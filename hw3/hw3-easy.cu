@@ -1,4 +1,4 @@
-// 版本 v5 = v4 + [優化5] 上界剪枝（dv + w > U 就 break）
+// 版本 v6 = v5 + [優化6] 依平均出度選擇 T / G（已修正：Block 數依 T 調整、chunk 大小與 T 無關）
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
@@ -320,6 +320,19 @@ apsp_block_per_src_kernel(const int* __restrict__ row_ptr,      // [優化4] 單
     }
 }
 
+// [優化6] 依平均出度選擇每個 Block 的執行緒數 T 與 sub-warp 大小 G（原本固定 T=256, G=4）
+typedef void (*KFn)(const int*, const int*, const unsigned*, int, int, int, int, int, int*, int*, int*);
+struct Cfg { KFn f; int T; int G; };
+
+static Cfg pick_cfg(int T, int G) {
+    if (T == 64  && G == 4)  return { apsp_block_per_src_kernel<64, 4>,   64, 4 };
+    if (T == 128 && G == 8)  return { apsp_block_per_src_kernel<128, 8>,  128, 8 };
+    if (G == 4)              return { apsp_block_per_src_kernel<256, 4>,  256, 4 };
+    if (G == 16)             return { apsp_block_per_src_kernel<256, 16>, 256, 16 };
+    if (G == 32)             return { apsp_block_per_src_kernel<256, 32>, 256, 32 };
+    return { apsp_block_per_src_kernel<256, 8>, 256, 8 };
+}
+
 // ---- [優化3] GPU 建圖 kernel 開始 ----
 // [優化4] 單一 CSR：先依 src 分組（count + scatter，和 v3 相同），再「一個 Block 負責一個頂點」
 //         用 shared memory 的 counting sort 把該頂點的邊依權重由小到大排好（w <= 1000 < 1024 個 bin）。
@@ -529,8 +542,16 @@ int main(int argc, char* argv[]) {
     // ---- [優化3] GPU 建圖 結束 ----
 
     // [新增 Block-per-Source] 依可用顯存決定每批處理的起點數與常駐 Block 數
-    constexpr int TPB = 256;
-    constexpr int GRP = 4;
+    // [優化6] 原本: constexpr int TPB = 256; constexpr int GRP = 4;
+    //         稀疏圖用小 Block (同時跑更多 source、同步更便宜)；稠密圖用較大的 G 讓更多 lane 掃邊。
+    //         可用 HW3_G=4/8/16/32 強制指定。
+    Cfg cfg;
+    if (const char* s = getenv("HW3_G"))  cfg = pick_cfg(256, atoi(s));
+    else if (avg_deg < 6)                 cfg = pick_cfg(64, 4);
+    else if (avg_deg < 16)                cfg = pick_cfg(128, 8);
+    else if (avg_deg < 48)                cfg = pick_cfg(256, 16);
+    else                                  cfg = pick_cfg(256, 8);
+    const int TPB = cfg.T;
 
     size_t free_bytes = 0, total_bytes = 0;
     cudaMemGetInfo(&free_bytes, &total_bytes);
@@ -540,7 +561,13 @@ int main(int argc, char* argv[]) {
     const size_t per_block_state_bytes = std::max((size_t)1, (size_t)6 * (size_t)n * sizeof(int));
     const size_t usable_bytes = (free_bytes > (64ULL << 20)) ? (free_bytes - (64ULL << 20)) : (free_bytes / 2);
 
-    int num_blocks = std::max(1, std::min(n > 0 ? n : 1, prop.multiProcessorCount * 4));
+    // [優化6 修正] 原本固定 SM*4 個 Block；但 T 縮小後常駐執行緒會變少
+    //             （T=64 時每個 SM 只剩 v5 的 1/4 = 256 條執行緒）。
+    //             改成依 T 調整，維持每個 SM 約 1024 條常駐執行緒（T=256 時與 v5 完全相同）。
+    //             可用 HW3_BPS=<每個 SM 的 Block 數> 強制指定來掃描。
+    int blocks_per_sm = std::max(1, 1024 / TPB);
+    if (const char* s = getenv("HW3_BPS")) blocks_per_sm = std::max(1, atoi(s));
+    int num_blocks = std::max(1, std::min(n > 0 ? n : 1, prop.multiProcessorCount * blocks_per_sm));
     while (num_blocks > 1 && (size_t)num_blocks * per_block_state_bytes > usable_bytes / 2) {
         num_blocks /= 2;
     }
@@ -560,7 +587,9 @@ int main(int argc, char* argv[]) {
     //         pinned buffer 因此只剩 128 MB，配置時間幾乎可忽略。
     {
         const size_t chunk_bytes = (size_t)128 << 20;
-        const size_t cap = std::max((size_t)num_blocks_per * 3, chunk_bytes / per_src_bytes);  // 至少讓每個 Block 有 3 個 src 可做
+        // [優化6 修正] 原本用 num_blocks_per*3；Block 變多後 chunk（pinned buffer）會跟著變大，
+        //             cudaHostAlloc 變慢。改成和 v5 相同的 SM*6 個 src，與 T 無關。
+        const size_t cap = std::max((size_t)prop.multiProcessorCount * 6, chunk_bytes / per_src_bytes);
         batch_size = (int)std::max((size_t)1, std::min((size_t)batch_size, cap));
     }
 
@@ -640,7 +669,7 @@ int main(int argc, char* argv[]) {
         const size_t batch_elems = (size_t)cur_batch_count * (size_t)n;
 
         cudaMemsetAsync(d_src_counter + t, 0, sizeof(int), stream[t]);
-        apsp_block_per_src_kernel<TPB, GRP><<<cur_blocks, TPB, 0, stream[t]>>>(
+        cfg.f<<<cur_blocks, TPB, 0, stream[t]>>>(   // [優化6]
             d_row_ptr, d_mid, d_adj,        // [優化4]
             n, delta, prune,                // [優化5]
             src_base, cur_batch_count,
