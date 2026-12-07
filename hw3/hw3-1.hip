@@ -4,6 +4,7 @@
 //      -> 改用不需要 mask 的 __shfl_xor / __shfl_down
 //   2. AMD 的 wavefront 不一定是 32（CDNA 是 64、RDNA 預設 32）
 //      -> 迴圈從 warpSize / 2 開始，(x & 31) 改成 (x % warpSize)
+// [AMD 優化] 每個 CU 的 Block 數改成可用 HW3_BPS 調整（標 [AMD 優化]），並在 [Timing] 印出 CU 數與 Block 數
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
@@ -545,7 +546,12 @@ int main(int argc, char* argv[]) {
     const size_t per_block_state_bytes = std::max((size_t)1, (size_t)6 * (size_t)n * sizeof(int));
     const size_t usable_bytes = (free_bytes > (64ULL << 20)) ? (free_bytes - (64ULL << 20)) : (free_bytes / 2);
  
-    int num_blocks = std::max(1, std::min(n > 0 ? n : 1, prop.multiProcessorCount * 4));
+    // [AMD 優化] 每個 CU 的常駐 Block 數可調（NVIDIA 版固定 4）：AMD 的 CU 數較少，增加 Block 數提高佔用率
+    //            用環境變數 HW3_BPS 設定；[修改] 預設由 4 改成 16
+    //            實測 p40k1：BPS 4 / 8 / 16 時每批 kernel 平均 132 / 72 / 56 ms
+    int bps = 16;
+    if (const char* s = getenv("HW3_BPS")) bps = std::max(1, atoi(s));
+    int num_blocks = std::max(1, std::min(n > 0 ? n : 1, prop.multiProcessorCount * bps));
     while (num_blocks > 1 && (size_t)num_blocks * per_block_state_bytes > usable_bytes / 2) {
         num_blocks /= 2;
     }
@@ -667,7 +673,8 @@ int main(int argc, char* argv[]) {
  
     const double total_host_ms = Ms(Clock::now() - t_start).count();
     fprintf(stderr,
-            "[Timing] read+build_CSR: %.3f ms | host_wait_gpu(sync): %.3f ms | fwrite: %.3f ms | total_host: %.3f ms\n",
+            "[Timing] CU: %d | BPS: %d | blocks: %d | read+build_CSR: %.3f ms | host_wait_gpu(sync): %.3f ms | fwrite: %.3f ms | total_host: %.3f ms\n",
+            prop.multiProcessorCount, bps, num_blocks,   // [AMD 優化] 確認設定有生效
             read_and_csr_ms, gpu_and_d2h_ms, fwrite_ms, total_host_ms);
  
     return 0;
