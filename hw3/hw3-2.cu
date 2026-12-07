@@ -3,6 +3,11 @@
 //   [hw3-2-2] 起點分批，第 b 批交給 GPU (b % 2)；兩張 GPU 不需要互相通訊
 //   [hw3-2-3] 每張 GPU 各 2 組 stream / buffer，共 4 個 slot 輪流使用，GPU 計算與 fwrite 重疊
 //   [hw3-2-4] 出度與 w 總和改在 Host 算一次（原本每張 GPU 各算一次再 D2H）
+//   [hw3-2-5] 寫檔改成多條 thread 同時 pwrite（nsys：單一 fwrite 每批約 74 ms，比 kernel 的 43 ms 慢，GPU 一直在等）
+//             thread 數用 HW3_WT 設定，[修改] 預設改成 1；每批切成 WT 段，各寫到檔案中對應的位置
+//   [hw3-2-6] pinned buffer 改成「第一次用到才配置」：配置時（每個約 88 ms）GPU 已經在算前幾批
+//   [hw3-2-7] 結尾 close 後直接 _exit(0)，跳過 cudaFreeHost（nsys：4 次共約 122 ms）
+//             [修正] _exit 會讓 nsys 收不到後半段的 GPU 紀錄；[修改] 預設改回正常結束，HW3_FAST_EXIT=1 才用 _exit
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
@@ -10,6 +15,10 @@
 #include <algorithm>
 #include <chrono>
 #include <new>
+#include <thread>      // [hw3-2-5]
+#include <atomic>      // [hw3-2-5]
+#include <fcntl.h>     // [hw3-2-5] open
+#include <unistd.h>    // [hw3-2-5] pwrite / ftruncate / close / _exit
 #include <cuda_runtime.h>
 
 const int INF = (1 << 30) - 1;
@@ -576,17 +585,14 @@ int main(int argc, char* argv[]) {
         cudaMalloc(&d_src_counter[k], sizeof(int));
         cudaMalloc(&d_out_dist[k], max_batch_elems * sizeof(int));
         cudaMalloc(&d_block_state[k], (size_t)num_blocks_per * (size_t)6 * (size_t)std::max(n, 1) * sizeof(int));
-        if (cudaMallocHost(&host_batch_dist[k], max_batch_elems * sizeof(int)) != cudaSuccess || !host_batch_dist[k]) {
-            fprintf(stderr, "cudaMallocHost failed\n");
-            return 1;
-        }
+        // [hw3-2-6] pinned buffer 不在這裡配置，改到主迴圈第一次用到時才配置
     }
 
     // 所有 Device / Host 資源集中在這裡釋放
     auto release_all = [&]() {
         for (int k = 0; k < nslot; ++k) {
             cudaSetDevice(k % ndev);
-            cudaFreeHost(host_batch_dist[k]);
+            if (host_batch_dist[k]) cudaFreeHost(host_batch_dist[k]);
             cudaFree(d_out_dist[k]);
             cudaFree(d_block_state[k]);
             cudaFree(d_src_counter[k]);
@@ -600,12 +606,27 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    FILE* fout = fopen(argv[2], "wb");
-    if (!fout) {
+    // [hw3-2-5] 改用 open + pwrite（多條 thread 可以同時寫同一個檔案的不同位置）
+    const int fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
         perror("open output");
         release_all();
         return 1;
     }
+    if (ftruncate(fd, (off_t)n * (off_t)n * (off_t)sizeof(int)) != 0) { /* 失敗也沒關係，pwrite 會自動延長檔案 */ }
+
+    int num_wt = 1;                                         // [hw3-2-5] 寫檔 thread 數；[修改] nsys 顯示多條 thread 沒有變快，預設改回 1
+    if (const char* s = getenv("HW3_WT")) num_wt = std::max(1, std::min(32, atoi(s)));
+    std::atomic<int> write_err(0);
+
+    // [hw3-2-5] 把 [buf, buf+bytes) 寫到檔案 offset 處；pwrite 可能只寫一部分，所以用迴圈
+    auto pwrite_all = [&](const char* buf, size_t bytes, off_t offset) {
+        while (bytes > 0) {
+            const ssize_t w = pwrite(fd, buf, std::min(bytes, (size_t)1 << 30), offset);
+            if (w <= 0) { write_err = 1; return; }
+            buf += w; bytes -= (size_t)w; offset += w;
+        }
+    };
 
     double gpu_and_d2h_ms = 0.0;   // Host 等 GPU (kernel + D2H) 的時間
     double fwrite_ms = 0.0;
@@ -619,10 +640,32 @@ int main(int argc, char* argv[]) {
         const auto t_w1 = Clock::now();
         gpu_and_d2h_ms += Ms(t_w1 - t_w0).count();
 
-        // [新增計時] 階段 3：fwrite 寫出結果
-        if (fwrite(host_batch_dist[k], sizeof(int), cnt * (size_t)n, fout) != cnt * (size_t)n) {
+        // [新增計時] 階段 3：寫出結果
+        // [hw3-2-5] 這一批切成 num_wt 段，每段一條 thread 同時 pwrite 到檔案中對應的位置
+        const char* buf = (const char*)host_batch_dist[k];
+        const size_t bytes = cnt * (size_t)n * sizeof(int);
+        const off_t base_off = (off_t)b * (off_t)batch_size * (off_t)n * (off_t)sizeof(int);
+        const size_t part = ((bytes / num_wt) + 4095) & ~(size_t)4095;   // 每段對齊 4 KB
+        std::vector<std::thread> ths;
+        size_t done = 0;
+        for (int i = 0; i < num_wt && done < bytes; ++i) {
+            const size_t len = std::min(part, bytes - done);
+            if (i == num_wt - 1 || len == bytes - done) {          // 最後一段留給自己這條 thread 寫
+                pwrite_all(buf + done, bytes - done, base_off + (off_t)done);
+                done = bytes;
+                break;
+            }
+            try {
+                ths.emplace_back(pwrite_all, buf + done, len, base_off + (off_t)done);
+            } catch (...) {
+                pwrite_all(buf + done, len, base_off + (off_t)done);   // 開不了 thread 就自己寫
+            }
+            done += len;
+        }
+        for (auto& th : ths) th.join();
+        if (write_err) {
             perror("write output");
-            fclose(fout);
+            close(fd);
             release_all();
             exit(1);
         }
@@ -648,6 +691,14 @@ int main(int argc, char* argv[]) {
             d_out_dist[k], d_block_state[k], d_src_counter[k]
         );
 
+        // [hw3-2-6] 第一次用到這個 slot 才配置 pinned buffer；此時 kernel 已經送出，GPU 在算，配置時間被蓋掉
+        if (!host_batch_dist[k]) {
+            if (cudaMallocHost(&host_batch_dist[k], max_batch_elems * sizeof(int)) != cudaSuccess || !host_batch_dist[k]) {
+                fprintf(stderr, "cudaMallocHost failed\n");
+                return 1;
+            }
+        }
+
         // TODO: cudaMemcpy distances back to host
         cudaMemcpyAsync(host_batch_dist[k], d_out_dist[k], batch_elems * sizeof(int),
                         cudaMemcpyDeviceToHost, stream[k]);
@@ -655,15 +706,26 @@ int main(int argc, char* argv[]) {
         if (b >= ndev) write_batch(b - ndev);   // 同一張 GPU 的上一批，與兩張 GPU 的計算重疊
     }
     for (int b = std::max(0, num_batches - ndev); b < num_batches; ++b) write_batch(b);
-    fclose(fout);
+    if (close(fd) != 0) {                       // [hw3-2-5]
+        perror("close output");
+        return 1;
+    }
 
     // TODO: cudaFree device arrays
-    release_all();
+    // [hw3-2-7] HW3_FAST_EXIT=1 時不呼叫 release_all()，省下 cudaFreeHost 約 122 ms
+    // [修改] 預設正常結束（nsys 要在程式正常結束時才會把 GPU 紀錄寫出來）
+    int fast_exit = 0;
+    if (const char* s = getenv("HW3_FAST_EXIT")) fast_exit = atoi(s) ? 1 : 0;
 
     const double total_host_ms = Ms(Clock::now() - t_start).count();
     fprintf(stderr,
-            "[Timing] ngpu: %d | read+build_CSR: %.3f ms | host_wait_gpu(sync): %.3f ms | fwrite: %.3f ms | total_host: %.3f ms\n",
-            ndev, read_and_csr_ms, gpu_and_d2h_ms, fwrite_ms, total_host_ms);
+            "[Timing] ngpu: %d | writers: %d | read+build_CSR: %.3f ms | host_wait_gpu(sync): %.3f ms | fwrite: %.3f ms | total_host: %.3f ms\n",
+            ndev, num_wt, read_and_csr_ms, gpu_and_d2h_ms, fwrite_ms, total_host_ms);
+    fflush(stderr);
+    if (fast_exit) _exit(0);                    // [hw3-2-7]
 
+    // [修正] 正常結束：先同步再釋放，讓 profiler 收到完整紀錄
+    for (int d = 0; d < ndev; ++d) { cudaSetDevice(d); cudaDeviceSynchronize(); }
+    release_all();
     return 0;
 }
