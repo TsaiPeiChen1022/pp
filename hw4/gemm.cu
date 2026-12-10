@@ -1,24 +1,20 @@
-// gemm.cu -- STEP v15: v14 + per-row / per-column scaling on the Tensor Core paths
+// gemm.cu -- STEP v16: v15 + less memory traffic around the Tensor Core paths
 //
-// v14 judge: a12 (FP32, tol 1e-5, distA = outer(uniform(-1,1), 20)) was WRONG on the new
-// 2-slice FP16 path: max err 6.2e-2.  Cause (spec 3.6: "make sure the values actually
-// fit in the format you choose"): v5..v14 scaled the WHOLE matrix by one power of two
-// so that its max is < 2^14. With row scale factors spanning many decades, the small
-// rows end up below FP16's range (zero / subnormal), while the judge measures the error
-// relative to each row's own norm (spec 3.3) -> huge relative error on those rows.
-// Ozaki was never affected: it already scales every row separately.
-// v15: both Tensor Core paths that convert FP32/FP64 to FP16 (1 slice and 2 slices)
-//   use one power-of-two exponent per row of op(A) and per column of op(B)
-//   (k_oz_rowexp, the same pass the Ozaki path uses; replaces the global max pass):
-//     x' = x * 2^(14 - e_row),  max_k |x'| < 2^14 in every row
-//   and the epilogue undoes 2^-(sA_i + sB_j) per element with ldexpf (exact, also when
-//   the result is subnormal).
-// What is left below FP16's range is < 2^-24 absolute after scaling, i.e. < 2^-38 of the
-// row max <= the row norm: negligible for the judge's error measure.
-// Native FP16/BF16 inputs are not scaled (unchanged).
+// Everything is identical to v15 except how the operands are prepared for tc_mainloop.
+//  1. No pack for operands that tc_mainloop can read in place: native FP16/BF16 input,
+//     K-contiguous (op(A) = N, op(B) = T), rows a multiple of 128, K a multiple of 32,
+//     16-byte aligned rows and batches.  The pack read + wrote the whole operand once
+//     more (v5: 18.6% of a01).  Public cases: A of a01, a03, a26?, a29-a32 and both
+//     operands of a02 / a29 are used in place.
+//  2. Pack kernels compute in float when the input is not FP64 (v15: everything went
+//     through a double smem tile and double ldexp; FP32 inputs now never touch the
+//     FP64 units).  Scaling by 2^s and the hi/lo split are exact in float as well
+//     (|x'| < 2^14; x' - fp16(x') is representable in float).
+//  3. The per-row exponent pass also uses float max/frexpf for non-FP64 input.
+// PP_GEMM_DEBUG=1 prints which operands were packed.
 //
-// From v14: Tensor Core -> Tensor Core x2 -> FP32 SIMT (+split-K) -> Ozaki -> FP64 SIMT.
-// PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|tc2|fp32|fp64|ozakiN overrides it.
+// From v15: Tensor Core -> Tensor Core x2 -> FP32 SIMT (+split-K) -> Ozaki -> FP64 SIMT.
+// PP_GEMM_FORCE=tc|tc2|fp32|fp64|ozakiN overrides the path.
 #include "gemm_device.cuh"
 #include <cmath>
 #include <cstdio>
@@ -229,6 +225,15 @@ __device__ __forceinline__ int row_shift(const int *exps, int64_t idx) {
     return e < -4000 ? 0 : 14 - e;
 }
 
+// v16: math type of the helper kernels: double only for FP64 input
+template <class T> struct MathT { using type = float; };
+template <> struct MathT<double> { using type = double; };
+__device__ __forceinline__ float  ldexp_m(float x, int s)  { return ldexpf(x, s); }
+__device__ __forceinline__ double ldexp_m(double x, int s) { return ldexp(x, s); }
+
+template <class TO> __device__ __forceinline__ TO to16(float v);
+template <> __device__ __forceinline__ __half to16<__half>(float v) { return __float2half_rn(v); }
+template <> __device__ __forceinline__ __nv_bfloat16 to16<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
 template <class TO> __device__ __forceinline__ TO to16(double v);
 template <> __device__ __forceinline__ __half to16<__half>(double v) { return __double2half(v); }
 template <> __device__ __forceinline__ __nv_bfloat16 to16<__nv_bfloat16>(double v) { return __double2bfloat16(v); }
@@ -238,26 +243,27 @@ template <> __device__ __forceinline__ __nv_bfloat16 to16<__nv_bfloat16>(double 
 template <class TI, class TO>
 __global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
                        const int *exps, TO *out, int Rp, int Kp) {
-    __shared__ double t[32][33];
+    using M = typename MathT<TI>::type;                          // v16
+    __shared__ M t[32][33];
     int b = blockIdx.z;
     const TI *Xb = X + (int64_t)b * sbatch;
     int r0 = blockIdx.y * 32, k0 = blockIdx.x * 32, tx = threadIdx.x, ty = threadIdx.y;
     if (sk == 1 || sr != 1) {            // coalesced along k
         for (int i = 0; i < 4; ++i) {
             int r = r0 + ty + 8 * i, k = k0 + tx;
-            t[ty + 8 * i][tx] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+            t[ty + 8 * i][tx] = (r < R && k < K) ? cvt<M>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : M(0);
         }
     } else {                             // coalesced along r
         for (int i = 0; i < 4; ++i) {
             int r = r0 + tx, k = k0 + ty + 8 * i;
-            t[tx][ty + 8 * i] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+            t[tx][ty + 8 * i] = (r < R && k < K) ? cvt<M>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : M(0);
         }
     }
     __syncthreads();
     for (int i = 0; i < 4; ++i) {
         int rr = ty + 8 * i;
         int s = row_shift(exps, (int64_t)b * Rp + r0 + rr);           // v15: per row
-        out[(int64_t)b * Rp * Kp + (int64_t)(r0 + rr) * Kp + k0 + tx] = to16<TO>(ldexp(t[rr][tx], s));
+        out[(int64_t)b * Rp * Kp + (int64_t)(r0 + rr) * Kp + k0 + tx] = to16<TO>(ldexp_m(t[rr][tx], s));
     }
 }
 
@@ -266,28 +272,29 @@ __global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_
 template <class TI>
 __global__ void k_pack2(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
                         const int *exps, __half *out, int Rp, int Kp, int64_t slice_elems) {
-    __shared__ double t[32][33];
+    using M = typename MathT<TI>::type;                          // v16
+    __shared__ M t[32][33];
     int b = blockIdx.z;
     const TI *Xb = X + (int64_t)b * sbatch;
     int r0 = blockIdx.y * 32, k0 = blockIdx.x * 32, tx = threadIdx.x, ty = threadIdx.y;
     if (sk == 1 || sr != 1) {
         for (int i = 0; i < 4; ++i) {
             int r = r0 + ty + 8 * i, k = k0 + tx;
-            t[ty + 8 * i][tx] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+            t[ty + 8 * i][tx] = (r < R && k < K) ? cvt<M>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : M(0);
         }
     } else {
         for (int i = 0; i < 4; ++i) {
             int r = r0 + tx, k = k0 + ty + 8 * i;
-            t[tx][ty + 8 * i] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+            t[tx][ty + 8 * i] = (r < R && k < K) ? cvt<M>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : M(0);
         }
     }
     __syncthreads();
     for (int i = 0; i < 4; ++i) {
         int rr = ty + 8 * i;
         int s = row_shift(exps, (int64_t)b * Rp + r0 + rr);           // v15: per row
-        double x = ldexp(t[rr][tx], s);                      // exact
-        __half hi = __double2half(x);
-        __half lo = __double2half(x - (double)__half2float(hi));   // residual is exact in double
+        M x = ldexp_m(t[rr][tx], s);                          // exact
+        __half hi = to16<__half>(x);
+        __half lo = to16<__half>(x - (M)__half2float(hi));    // residual is exact in M
         int64_t idx = (int64_t)b * Rp * Kp + (int64_t)(r0 + rr) * Kp + k0 + tx;
         out[idx] = hi;
         out[idx + slice_elems] = lo;
@@ -388,6 +395,7 @@ __host__ __device__ __forceinline__ int fix_e(int e) { return e < -4000 ? 0 : e;
 template <class TIN>
 __global__ void k_oz_rowexp(const TIN *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
                             int *exps, int Rp, int kchunk) {
+    using M = typename MathT<TIN>::type;                          // v16
     const TIN *Xb = X + (int64_t)blockIdx.z * sbatch;
     int r0 = blockIdx.x * 32;
     int k0 = blockIdx.y * kchunk, k1 = min(K, k0 + kchunk);
@@ -397,22 +405,22 @@ __global__ void k_oz_rowexp(const TIN *X, int R, int K, int64_t sr, int64_t sk, 
         for (int rr = 0; rr < 4; ++rr) {
             int r = r0 + warp * 4 + rr;
             if (r >= R) break;
-            double m = 0;
-            for (int k = k0 + lane; k < k1; k += 32) m = fmax(m, fabs(cvt<double>(Xb[(int64_t)r * sr + k])));
-            for (int o = 16; o; o >>= 1) m = fmax(m, __shfl_xor_sync(0xffffffff, m, o));
-            if (lane == 0 && m > 0) { int e; frexp(m, &e); atomicMax(eb + r, e); }
+            M m = 0;
+            for (int k = k0 + lane; k < k1; k += 32) m = max(m, abs(cvt<M>(Xb[(int64_t)r * sr + k])));
+            for (int o = 16; o; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffff, m, o));
+            if (lane == 0 && m > 0) { int e; frexp((double)m, &e); atomicMax(eb + r, e); }
         }
     } else {                             // rows contiguous along r: lanes along r
-        __shared__ double red[8][32];
+        __shared__ M red[8][32];
         int r = r0 + lane;
-        double m = 0;
+        M m = 0;
         if (r < R)
-            for (int k = k0 + warp; k < k1; k += 8) m = fmax(m, fabs(cvt<double>(Xb[(int64_t)k * sk + r * sr])));
+            for (int k = k0 + warp; k < k1; k += 8) m = max(m, abs(cvt<M>(Xb[(int64_t)k * sk + r * sr])));
         red[warp][lane] = m;
         __syncthreads();
         if (warp == 0 && r < R) {
-            for (int w = 1; w < 8; ++w) m = fmax(m, red[w][lane]);
-            if (m > 0) { int e; frexp(m, &e); atomicMax(eb + r, e); }
+            for (int w = 1; w < 8; ++w) m = max(m, red[w][lane]);
+            if (m > 0) { int e; frexp((double)m, &e); atomicMax(eb + r, e); }
         }
     }
 }
@@ -727,16 +735,27 @@ static bool run_tc2(const pp_gemm_desc &d, const void *A, const void *B, void *C
     return true;
 }
 
+// v16: can tc_mainloop read this 16-bit operand in place (logical rows R, K contiguous)?
+static bool usable_in_place(const void *p, bool k_contig, int R, int K, int64_t ld, int64_t stride, int batch) {
+    return k_contig && R % 128 == 0 && K % 32 == 0 && ld % 8 == 0 &&
+           (batch == 1 || stride % 8 == 0) && ((uintptr_t)p % 16 == 0);
+}
+static int g_last_packed = 0;   // debug: bit 0 = A packed, bit 1 = B packed
+
 template <class TI, class TO>
 static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
     const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
-    const int64_t bA = (int64_t)Mp * Kp, bB = (int64_t)Np * Kp;      // elements per batch
     const bool scaled = !(std::is_same<TI, TO>::value);              // FP32/FP64 -> FP16
+    const bool directA = !scaled && usable_in_place(A, d.opA == PP_OP_N, d.M, d.K, d.lda, d.strideA, d.batch);
+    const bool directB = !scaled && usable_in_place(B, d.opB == PP_OP_T, d.N, d.K, d.ldb, d.strideB, d.batch);
+    g_last_packed = (directA ? 0 : 1) | (directB ? 0 : 2);
+    const int64_t bA = directA ? 0 : (int64_t)Mp * Kp, bB = directB ? 0 : (int64_t)Np * Kp;   // packed elems per batch
     size_t oE = (size_t)d.batch * (bA + bB) * sizeof(TO);
     oE = (oE + 255) / 256 * 256;
-    char *ws = ws_reserve(oE + (scaled ? (size_t)d.batch * (Mp + Np) * sizeof(int) : 0));
-    if (!ws) return false;
-    TO *Ap = (TO *)ws, *Bp = Ap + (size_t)d.batch * bA;
+    size_t need = oE + (scaled ? (size_t)d.batch * (Mp + Np) * sizeof(int) : 0);
+    char *ws = need ? ws_reserve(need) : nullptr;
+    if (need && !ws) return false;
+    TO *Ap = (TO *)ws, *Bp = (TO *)ws + (size_t)d.batch * bA;
     int64_t asr = d.opA == PP_OP_N ? d.lda : 1, ask = d.opA == PP_OP_N ? 1 : d.lda;
     int64_t bsr = d.opB == PP_OP_N ? 1 : d.ldb, bsk = d.opB == PP_OP_N ? d.ldb : 1;
     int *eA = nullptr, *eB = nullptr;
@@ -749,16 +768,19 @@ static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C,
         k_oz_rowexp<TI><<<dim3((d.N + 31) / 32, (d.K + kchunk - 1) / kchunk, d.batch), 256, 0, st>>>(
             (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Np, kchunk);
     }
-    k_pack<TI, TO><<<dim3(Kp / 32, Mp / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TI *)A, d.M, d.K, asr, ask, d.strideA, eA, Ap, Mp, Kp);
-    k_pack<TI, TO><<<dim3(Kp / 32, Np / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Bp, Np, Kp);
+    if (!directA)
+        k_pack<TI, TO><<<dim3(Kp / 32, Mp / 32, d.batch), dim3(32, 8), 0, st>>>(
+            (const TI *)A, d.M, d.K, asr, ask, d.strideA, eA, Ap, Mp, Kp);
+    if (!directB)
+        k_pack<TI, TO><<<dim3(Kp / 32, Np / 32, d.batch), dim3(32, 8), 0, st>>>(
+            (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Bp, Np, Kp);
 
     TcOperands op = {};
-    op.A = (const char *)Ap; op.B = (const char *)Bp;
-    op.pitchA = op.pitchB = (int64_t)Kp * sizeof(TO);
-    op.batchA = bA * sizeof(TO); op.batchB = bB * sizeof(TO);
-    op.kbpp = (int)(op.pitchA / TcConfig::BKB);
+    if (directA) { op.A = (const char *)A;  op.pitchA = d.lda * sizeof(TO); op.batchA = d.strideA * sizeof(TO); }
+    else         { op.A = (const char *)Ap; op.pitchA = (int64_t)Kp * sizeof(TO); op.batchA = bA * sizeof(TO); }
+    if (directB) { op.B = (const char *)B;  op.pitchB = d.ldb * sizeof(TO); op.batchB = d.strideB * sizeof(TO); }
+    else         { op.B = (const char *)Bp; op.pitchB = (int64_t)Kp * sizeof(TO); op.batchB = bB * sizeof(TO); }
+    op.kbpp = (int)((int64_t)Kp * sizeof(TO) / TcConfig::BKB);
     op.npairs = 1;
     k_v6_tc<TO><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(
         op, d, eA, eB, Mp, Np, C);
@@ -826,6 +848,9 @@ extern "C" int pp_gemm(const pp_gemm_desc *desc, const void *A, const void *B, v
     if (g_debug)
         fprintf(stderr, "[pp_gemm] M=%d N=%d K=%d batch=%d typeAB=%d typeC=%d tol=%.1e est=%.1e -> %s\n",
                 d.M, d.N, d.K, d.batch, d.typeAB, d.typeC, d.tol, est, path_name[p]);
+    if (g_debug && p == PATH_TC)
+        fprintf(stderr, "[pp_gemm]   pack: %s\n", g_last_packed == 3 ? "A, B" : g_last_packed == 1 ? "A only" :
+                                                  g_last_packed == 2 ? "B only" : "none (both in place)");
     if (g_debug && p == PATH_OZAKI) fprintf(stderr, "[pp_gemm]   ozaki digits S=%d (%d INT8 products)\n", g_oz_S, g_oz_S * (g_oz_S + 1) / 2);
     if (p == PATH_FP32 || p == PATH_FP64) {
         switch (d.typeAB) {
