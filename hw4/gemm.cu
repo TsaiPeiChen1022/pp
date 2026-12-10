@@ -1,21 +1,18 @@
-// gemm.cu -- STEP v12: v11 + float epilogue with 2-wide stores on the Tensor Core path
+// gemm.cu -- STEP v13: v12 + narrow tiles for the FP64 SIMT path when N or M is small
 //
-// Everything is identical to v11 except the epilogue of the Tensor Core kernel.
-// Target: a23 (BF16, 16384 x 16384 x 32, C in FP32): K = 32 means almost no math;
-// the kernel is dominated by writing 1 GiB of C (v11: 2.39 ms of a 2.7 ms limit,
-// ~450 GB/s of the 1792 GB/s peak).
-//   v11: every element: double math (alpha * ldexp(acc, s)), a switch on typeC,
-//        one 4-byte store at a time
-//   v12: typeC FP32 / FP16 / BF16: float math, alpha * 2^unscale folded into one
-//        float factor; FP32 C with beta = 0 and even ldc / strideC / 8-byte aligned
-//        base: the two neighbouring columns of an mma fragment are written with one
-//        8-byte float2 store (each 16x8 fragment row: 4 lanes x 8 B = one 32-byte sector)
-//        typeC FP64 keeps the v11 double epilogue.
-// Precision: this path is only used when tol >= ~2e-4 (FP16/BF16 inputs: whenever the
-// FP32 accumulation estimate allows it), far above float rounding of alpha (2^-24).
-// Also helps every other Tensor Core case (A1, A2, a26, A8).
+// Everything is identical to v12 except the tile shape of the FP64 SIMT kernel.
+// Target: a22 (FP64, M = 16384, N = 16, K = 16384, tol 1e-12). Ozaki needs M, N >= 64,
+// so it runs on FP64 SIMT with 64 x 64 tiles: N = 16 fills only a quarter of every tile,
+// and ncu shows the FP64 pipe 99% busy -- 75% of it multiplying the zero padding
+// (useful rate 0.37 TFLOPS vs the 1.6 TFLOPS FP64 peak).
+// v13: FP64 SIMT picks the tile by shape (same kernel template, other TM x TN):
+//     N <= 16 : 4 x 1 outputs per thread -> 64 x 16 tile
+//     M <= 16 : 1 x 4 outputs per thread -> 16 x 64 tile
+//     else    : 4 x 4 (v12)                -> 64 x 64 tile
+// Expected a22: 2 * 16384 * 16 * 16384 = 8.6 GFLOP at ~1.6-1.8 TFLOPS -> ~5-6 ms.
+// The FP32 SIMT path is unchanged.
 //
-// From v11: Tensor Core (FP16/BF16) -> FP32 SIMT (+split-K) -> Ozaki (INT8) -> FP64 SIMT.
+// From v12: Tensor Core (FP16/BF16) -> FP32 SIMT (+split-K) -> Ozaki (INT8) -> FP64 SIMT.
 // PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides it.
 #include "gemm_device.cuh"
 #include <cmath>
@@ -618,6 +615,8 @@ static void launch_simt(const pp_gemm_desc &d, const void *A, const void *B, voi
         P = (double *)ws_reserve((size_t)d.batch * splits * d.M * d.N * sizeof(double));
         if (!P) { splits = 1; kper = d.K; }
     }
+    if (g_debug && sizeof(CT) == 8)
+        fprintf(stderr, "[pp_gemm]   fp64 tile %d x %d (%d x %d per thread)\n", BM, BN, TM, TN);
     if (g_debug && splits > 1)
         fprintf(stderr, "[pp_gemm]   split-K: %d splits of %d k-steps (tiles=%lld)\n", splits, kper, (long long)tiles);
     dim3 grid((d.N + BN - 1) / BN, (d.M + BM - 1) / BM, d.batch * splits);
@@ -668,8 +667,10 @@ static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C,
 
 template <class T>
 static void run_simt(Path p, const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
-    if (p == PATH_FP32) launch_simt<T, float, 8, 8>(d, A, B, C, st);
-    else                launch_simt<T, double, 4, 4>(d, A, B, C, st);
+    if (p == PATH_FP32)  launch_simt<T, float, 8, 8>(d, A, B, C, st);
+    else if (d.N <= 16)  launch_simt<T, double, 4, 1>(d, A, B, C, st);   // v13: 64 x 16 tile
+    else if (d.M <= 16)  launch_simt<T, double, 1, 4>(d, A, B, C, st);   // v13: 16 x 64 tile
+    else                 launch_simt<T, double, 4, 4>(d, A, B, C, st);
 }
 
 extern "C" int pp_gemm_init(void) {
