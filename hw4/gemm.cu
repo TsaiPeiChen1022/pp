@@ -1,19 +1,24 @@
-// gemm.cu -- STEP v13: v12 + narrow tiles for the FP64 SIMT path when N or M is small
+// gemm.cu -- STEP v14: v13 + FP32-level accuracy on Tensor Cores (two FP16 slices)
 //
-// Everything is identical to v12 except the tile shape of the FP64 SIMT kernel.
-// Target: a22 (FP64, M = 16384, N = 16, K = 16384, tol 1e-12). Ozaki needs M, N >= 64,
-// so it runs on FP64 SIMT with 64 x 64 tiles: N = 16 fills only a quarter of every tile,
-// and ncu shows the FP64 pipe 99% busy -- 75% of it multiplying the zero padding
-// (useful rate 0.37 TFLOPS vs the 1.6 TFLOPS FP64 peak).
-// v13: FP64 SIMT picks the tile by shape (same kernel template, other TM x TN):
-//     N <= 16 : 4 x 1 outputs per thread -> 64 x 16 tile
-//     M <= 16 : 1 x 4 outputs per thread -> 16 x 64 tile
-//     else    : 4 x 4 (v12)                -> 64 x 64 tile
-// Expected a22: 2 * 16384 * 16 * 16384 = 8.6 GFLOP at ~1.6-1.8 TFLOPS -> ~5-6 ms.
-// The FP32 SIMT path is unchanged.
+// Everything from v13 is unchanged. New: PATH_TC2 for FP32/FP64 inputs whose tol is
+// too tight for one FP16 rounding but loose enough for FP32-level accuracy (A3, e.g.
+// a09-a12 with tol 1e-5), on compute-bound shapes (M, N >= 1024).
+// Spec 3.6 asks "whether the answer changes for FP32-level accuracy". It does:
+//   FP64 level: INT8 is 524x faster than FP64, 28 products still win by far (Ozaki).
+//   FP32 level: FP16 Tensor Cores are only 2x faster than FP32 cores (209.5 vs 104.8),
+//               so splitting pays only if very few products are needed.
+// Split (after the same power-of-two scaling as the 1-slice TC path, max|x| < 2^14):
+//     hi = fp16(x),  lo = fp16(x - hi)        x = hi + lo + O(2^-22 |x|)
+//     A B^T ~= Ahi Bhi^T + Ahi Blo^T + Alo Bhi^T     (Alo Blo^T ~ 2^-22, dropped)
+// The 3 products run as one long-K loop of tc_mainloop (pair list), small terms first,
+// into one FP32 accumulator; the epilogue undoes the scaling (v12 float epilogue).
+// Error estimate: TC_C * 3 * 2^-22 + ACC_C * sqrt(K) * 2^-24 (the accumulation error is
+// dominated by the hi*hi pass of length K; the lo passes add values ~2^-11 smaller).
+// Cost: 3 Tensor Core products + max|x| pass + 2-slice pack.
+// Also: k_v6_tc now loops over npairs * kbpp k-blocks (npairs = 1 everywhere else).
 //
-// From v12: Tensor Core (FP16/BF16) -> FP32 SIMT (+split-K) -> Ozaki (INT8) -> FP64 SIMT.
-// PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides it.
+// From v13: Tensor Core -> Tensor Core x2 (new) -> FP32 SIMT (+split-K) -> Ozaki -> FP64 SIMT.
+// PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|tc2|fp32|fp64|ozakiN overrides it.
 #include "gemm_device.cuh"
 #include <cmath>
 #include <cstdio>
@@ -249,6 +254,39 @@ __global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_
     }
 }
 
+// v14: two FP16 slices of the scaled value: hi = fp16(x), lo = fp16(x - hi).
+// out[0][b][Rp][Kp] = hi, out[1][b][Rp][Kp] = lo (slice_elems apart).
+template <class TI>
+__global__ void k_pack2(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
+                        const unsigned long long *mx_bits, __half *out, int Rp, int Kp, int64_t slice_elems) {
+    __shared__ double t[32][33];
+    int b = blockIdx.z;
+    const TI *Xb = X + (int64_t)b * sbatch;
+    int r0 = blockIdx.y * 32, k0 = blockIdx.x * 32, tx = threadIdx.x, ty = threadIdx.y;
+    if (sk == 1 || sr != 1) {
+        for (int i = 0; i < 4; ++i) {
+            int r = r0 + ty + 8 * i, k = k0 + tx;
+            t[ty + 8 * i][tx] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            int r = r0 + tx, k = k0 + ty + 8 * i;
+            t[tx][ty + 8 * i] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+        }
+    }
+    __syncthreads();
+    int s = scale_exp(mx_bits);
+    for (int i = 0; i < 4; ++i) {
+        int rr = ty + 8 * i;
+        double x = ldexp(t[rr][tx], s);                      // exact
+        __half hi = __double2half(x);
+        __half lo = __double2half(x - (double)__half2float(hi));   // residual is exact in double
+        int64_t idx = (int64_t)b * Rp * Kp + (int64_t)(r0 + rr) * Kp + k0 + tx;
+        out[idx] = hi;
+        out[idx + slice_elems] = lo;
+    }
+}
+
 // Tensor Core GEMM on packed operands: main loop from gemm_device.cuh, epilogue here.
 // ---- v12 epilogue helpers
 __device__ __forceinline__ float pow2f_exact(int s) {          // exact 2^s for s in [-126, 127]
@@ -278,7 +316,7 @@ k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const unsigned lo
     using Cfg = TcConfig;
     float acc[Cfg::MT][Cfg::NT][4];
     int b = blockIdx.z, m0 = blockIdx.y * Cfg::BM, n0 = blockIdx.x * Cfg::BN;
-    tc_mainloop<T>(acc, smem, op, b, m0, n0, 0, op.kbpp);
+    tc_mainloop<T>(acc, smem, op, b, m0, n0, 0, op.npairs * op.kbpp);   // v14: all pairs
     int unscale = -(scale_exp(mxA) + scale_exp(mxB));     // undo the pack scaling exactly
 
     if (d.typeC == PP_FP64) {            // v11 epilogue, unchanged
@@ -463,8 +501,8 @@ static char *ws_reserve(size_t bytes) {
 }
 
 // ---------------------------------------------------------------- host: dispatcher
-enum Path { PATH_FP32 = 0, PATH_FP64 = 1, PATH_TC = 2, PATH_OZAKI = 3 };
-static const char *path_name[] = {"fp32-simt", "fp64-simt", "tensor-core", "ozaki-int8"};
+enum Path { PATH_FP32 = 0, PATH_FP64 = 1, PATH_TC = 2, PATH_OZAKI = 3, PATH_TC2 = 4 };
+static const char *path_name[] = {"fp32-simt", "fp64-simt", "tensor-core", "ozaki-int8", "tensor-core-x2"};
 static int g_oz_S = 0;          // digits chosen for the Ozaki path
 static int g_num_sms = 170;
 static const double SAFETY = 0.5;            // a path is allowed if err_est <= SAFETY * tol
@@ -517,6 +555,7 @@ static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cud
     simt_split_plan(d, BDY * 8, BDX * 8, &sp32, &kper32);
     double acc_err32 = ACC_C * std::sqrt((double)kper32) * std::ldexp(1.0, -24);
     double est_32 = acc_err32 + (d.typeAB == PP_FP64 ? 2 * std::ldexp(1.0, -24) : 0.0);
+    double est_tc2 = TC_C * 3 * std::ldexp(1.0, -22) + acc_err;              // v14: hi/lo slices
     double lim = SAFETY * d.tol;
     if (g_force) {
         if (!strncmp(g_force, "ozaki", 5)) {
@@ -524,11 +563,14 @@ static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cud
             *est_out = ozaki_est(d.K, g_oz_S);
             return PATH_OZAKI;
         }
+        if (!strcmp(g_force, "tc2")) { *est_out = est_tc2; return PATH_TC2; }
         Path p = !strcmp(g_force, "fp64") ? PATH_FP64 : (!strcmp(g_force, "fp32") ? PATH_FP32 : PATH_TC);
         *est_out = p == PATH_TC ? est_tc : (p == PATH_FP32 ? est_32 : 0.0);
         return p;
     }
     if (est_tc <= lim) { *est_out = est_tc; return PATH_TC; }
+    // v14: two FP16 slices on Tensor Cores (compute-bound shapes only)
+    if (!in16 && d.M >= 1024 && d.N >= 1024 && est_tc2 <= lim) { *est_out = est_tc2; return PATH_TC2; }
     if (!in16 && est_32 <= lim && (d.typeAB == PP_FP32 || fp64_fits_fp32(d, A, B, st))) {
         *est_out = est_32;
         return PATH_FP32;
@@ -630,6 +672,42 @@ static void launch_simt(const pp_gemm_desc &d, const void *A, const void *B, voi
 }
 
 // Returns false if the workspace is not available (caller falls back to SIMT).
+// v14: FP32-level GEMM as 3 FP16 Tensor Core products (Ahi Bhi + Ahi Blo + Alo Bhi).
+template <class TI>
+static bool run_tc2(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
+    const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
+    const int64_t slA = (int64_t)d.batch * Mp * Kp, slB = (int64_t)d.batch * Np * Kp;   // elements per slice
+    char *ws = ws_reserve((size_t)2 * (slA + slB) * sizeof(__half));
+    if (!ws) return false;
+    __half *Ap = (__half *)ws, *Bp = Ap + 2 * slA;
+    unsigned long long *mxA = g_range + 2, *mxB = g_range + 3;
+    cudaMemsetAsync(g_range + 2, 0, 2 * sizeof(unsigned long long), st);
+    int ra = d.opA == PP_OP_N ? d.M : d.K, ca = d.opA == PP_OP_N ? d.K : d.M;
+    int rb = d.opB == PP_OP_N ? d.K : d.N, cb = d.opB == PP_OP_N ? d.N : d.K;
+    k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)A, ra, ca, d.lda, d.strideA, d.batch, mxA);
+    k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)B, rb, cb, d.ldb, d.strideB, d.batch, mxB);
+    int64_t asr = d.opA == PP_OP_N ? d.lda : 1, ask = d.opA == PP_OP_N ? 1 : d.lda;
+    int64_t bsr = d.opB == PP_OP_N ? 1 : d.ldb, bsk = d.opB == PP_OP_N ? d.ldb : 1;
+    k_pack2<TI><<<dim3(Kp / 32, Mp / 32, d.batch), dim3(32, 8), 0, st>>>(
+        (const TI *)A, d.M, d.K, asr, ask, d.strideA, mxA, Ap, Mp, Kp, slA);
+    k_pack2<TI><<<dim3(Kp / 32, Np / 32, d.batch), dim3(32, 8), 0, st>>>(
+        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, mxB, Bp, Np, Kp, slB);
+
+    TcOperands op = {};
+    op.A = (const char *)Ap; op.B = (const char *)Bp;
+    op.pitchA = op.pitchB = (int64_t)Kp * 2;
+    op.sliceA = slA * 2; op.sliceB = slB * 2;               // bytes between hi and lo
+    op.batchA = (int64_t)Mp * Kp * 2; op.batchB = (int64_t)Np * Kp * 2;
+    op.kbpp = Kp * 2 / TcConfig::BKB;
+    op.npairs = 3;                                          // small terms first, then hi*hi
+    op.pa[0] = 1; op.pb[0] = 0;                             // Alo * Bhi
+    op.pa[1] = 0; op.pb[1] = 1;                             // Ahi * Blo
+    op.pa[2] = 0; op.pb[2] = 0;                             // Ahi * Bhi
+    k_v6_tc<__half><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(
+        op, d, mxA, mxB, C);
+    return true;
+}
+
 template <class TI, class TO>
 static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
     const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
@@ -700,6 +778,16 @@ extern "C" int pp_gemm(const pp_gemm_desc *desc, const void *A, const void *B, v
             case PP_BF16: ok = run_tc<__nv_bfloat16, __nv_bfloat16>(d, A, B, C, stream); break;
             case PP_FP32: ok = run_tc<float, __half>(d, A, B, C, stream); break;
             default:      ok = run_tc<double, __half>(d, A, B, C, stream); break;
+        }
+        if (!ok) p = (d.typeAB == PP_FP64) ? PATH_FP64 : PATH_FP32;   // no workspace: SIMT fallback
+    }
+    if (p == PATH_TC2) {
+        bool ok = false;
+        switch (d.typeAB) {
+            case PP_FP32: ok = run_tc2<float>(d, A, B, C, stream); break;
+            case PP_FP64: ok = run_tc2<double>(d, A, B, C, stream); break;
+            case PP_FP16: ok = run_tc2<__half>(d, A, B, C, stream); break;
+            default:      ok = run_tc2<__nv_bfloat16>(d, A, B, C, stream); break;
         }
         if (!ok) p = (d.typeAB == PP_FP64) ? PATH_FP64 : PATH_FP32;   // no workspace: SIMT fallback
     }
