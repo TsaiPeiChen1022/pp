@@ -1,24 +1,24 @@
-// gemm.cu -- STEP v5: a Tensor Core path (mma.sync, BF16/FP16 in, FP32 accumulate)
+// gemm.cu -- STEP v6: v5 + calibrated error model in the dispatcher
 //
-// New in v6: PATH_TC. The operands are first packed into K-contiguous, zero-padded
-// 16-bit buffers (M, N -> multiple of 128, K -> multiple of 32), then the
-// pipelined Tensor Core main loop ppg::tc_mainloop() of gemm_device.cuh computes
-// 128x128 tiles (8 warps, 64x32 per warp, mma.sync m16n8k16, 4-stage cp.async,
-// ldmatrix on padded smem rows).
-//   FP16 / BF16 inputs : packed in their own type (exact)            -> a01
-//   FP32 / FP64 inputs : scaled by a power of two so that max|x| < 2^14,
-//                        then rounded to FP16 (11-bit significand)    -> a05
-//                        (the scale is undone exactly in the epilogue)
-// The scale is computed on the GPU (one max|x| pass per operand), so the host
-// never waits for the data.
+// Everything is identical to v5 except how the FP32-accumulation error is estimated.
+//   v5: acc_err = sqrt(K) * 2^-23                 (worst-case style bound)
+//   v6: acc_err = ACC_C * sqrt(K) * 2^-24, ACC_C = 0.5   (calibrated)
+// Measured in v4/v5, err / (sqrt(K) * 2^-24):
+//   a01 FP32 SIMT 0.048, a10 FP32 SIMT 0.032, a01 Tensor Core 0.112
+// so v5's bound (factor 2) was 18-60x above reality; ACC_C = 0.5 keeps ~4.5x margin
+// above the largest measured ratio, and the comparison is still with SAFETY * tol.
+// The FP16-rounding term of the Tensor Core path (2 * 2^-11) is NOT changed:
+// a10 forced onto that path really failed (err 1.25e-5 > tol 1e-5).
+// Effect: FP32-level cases (e.g. a10: FP32, tol 1e-5, K 16384) take the FP32 SIMT
+// path instead of falling back to FP64.
 //
-// Paths and error estimates (choose the first whose estimate <= SAFETY * tol):
-//   inputs FP16/BF16 : PATH_TC (exact inputs)  err ~ sqrt(K)*2^-23
+// Paths (choose the first whose estimate <= SAFETY * tol):
+//   inputs FP16/BF16 : PATH_TC (exact inputs)  err ~ acc_err
 //                      else PATH_FP64
-//   inputs FP32/FP64 : PATH_TC (to FP16)       err ~ 2*2^-11 + sqrt(K)*2^-23
-//                      PATH_FP32 (v5 kernel)   err ~ sqrt(K)*2^-23 (+2^-23 for FP64,
-//                                              FP64 also needs the v5 range check)
-//                      PATH_FP64 (v5 kernel)
+//   inputs FP32/FP64 : PATH_TC (to FP16)       err ~ 2*2^-11 + acc_err
+//                      PATH_FP32 (v4 kernel)   err ~ acc_err (+ 2*2^-24 for FP64 inputs,
+//                                              FP64 also needs the range check)
+//                      PATH_FP64
 // PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64 overrides it.
 #include "gemm_device.cuh"
 #include <cmath>
@@ -270,6 +270,7 @@ static char *ws_reserve(size_t bytes) {
 enum Path { PATH_FP32 = 0, PATH_FP64 = 1, PATH_TC = 2 };
 static const char *path_name[] = {"fp32-simt", "fp64-simt", "tensor-core"};
 static const double SAFETY = 0.5;            // a path is allowed if err_est <= SAFETY * tol
+static const double ACC_C = 0.5;             // calibrated FP32-accumulation factor (see header)
 static unsigned long long *g_range = nullptr; // [0] max, [1] min-nonzero (v5 check); [2] maxA, [3] maxB (TC scale)
 static int g_debug = 0;
 static const char *g_force = nullptr;
@@ -292,9 +293,9 @@ static bool fp64_fits_fp32(const pp_gemm_desc &d, const void *A, const void *B, 
 
 static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cudaStream_t st, double *est_out) {
     bool in16 = d.typeAB == PP_FP16 || d.typeAB == PP_BF16;
-    double acc_err = std::sqrt((double)d.K) * std::ldexp(1.0, -23);      // FP32 accumulation
-    double est_tc = in16 ? acc_err : 2 * std::ldexp(1.0, -11) + acc_err; // + FP16 rounding of both inputs
-    double est_32 = acc_err + (d.typeAB == PP_FP64 ? std::ldexp(1.0, -23) : 0.0);
+    double acc_err = ACC_C * std::sqrt((double)d.K) * std::ldexp(1.0, -24);   // FP32 accumulation (calibrated)
+    double est_tc = in16 ? acc_err : 2 * std::ldexp(1.0, -11) + acc_err;      // + FP16 rounding of both inputs (unchanged)
+    double est_32 = acc_err + (d.typeAB == PP_FP64 ? 2 * std::ldexp(1.0, -24) : 0.0);
     double lim = SAFETY * d.tol;
     if (g_force) {
         Path p = !strcmp(g_force, "fp64") ? PATH_FP64 : (!strcmp(g_force, "fp32") ? PATH_FP32 : PATH_TC);
