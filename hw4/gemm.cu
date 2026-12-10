@@ -1,20 +1,28 @@
-// gemm.cu -- STEP v10: v9 + automatic split-K when there are too few output tiles
+// gemm.cu -- STEP v11: v10 + split-K-aware error estimate (so a24 can actually use it)
 //
-// Everything is identical to v9 except the scheduling of the SIMT kernel
-// (paths fp32-simt and fp64-simt).
-// Problem: one block computes one output tile. If C has fewer tiles than the GPU
-// has SMs (170), most SMs idle. a24 (M = N = 128, K = 1048576) has ONE 128x128 tile.
-// v10: if tiles * batch < 2 * #SM, K is split into `splits` ranges (multiples of BK);
-//   grid.z = batch * splits; every block computes a partial C over its K range and
-//   writes it (as double) to a workspace; k_splitk_reduce sums the partials in FP64
-//   and applies alpha / beta.
-//   splits = min(ceil(2 * #SM / tiles), K / 256)   (at least 256 k-steps per split)
-// Shorter FP32 accumulation chains also make the result more accurate.
-// Cases with enough tiles are unchanged (splits = 1, same code path as v9).
-// PP_GEMM_DEBUG=1 also prints the split-K decision.
+// v10 added split-K to the SIMT kernel, but a24 (FP32, tol 1e-5, M = N = 128,
+// K = 1048576) never reached it: the FP32 error estimate used the whole K,
+//     0.5 * sqrt(1048576) * 2^-24 = 3.1e-5 > 0.5 * tol = 5e-6,
+// so a24 went to the Ozaki path (S = 4), where 61% of the time is the digit pack.
+// v11 changes:
+//  1. The FP32 accumulation error depends on the length of each FP32 chain. With
+//     split-K, every block accumulates only kper values in FP32 and the partial sums
+//     are added in FP64, so the estimate uses kper instead of K:
+//        acc_err = ACC_C * sqrt(kper) * 2^-24
+//     (summing chunk errors: sqrt(sum_c e_c^2) <= ACC_C * sqrt(kper) * u * ||a|| ||b||).
+//     a24: kper = 3088 -> est 1.7e-6 <= 5e-6 -> FP32 SIMT with 340 splits.
+//  2. Split-K only when tiles * 4 < #SM (v10: tiles < 2 * #SM). Measured in v10:
+//     a21 (128 tiles, 3 splits) 2.00 -> 2.09 ms and a22 (256 tiles, 2 splits)
+//     23.36 -> 23.25 ms: no gain when the GPU is already ~full. Both go back to v9.
+// The split plan is computed once (simt_split_plan) and used by both the dispatcher
+// and the launcher, so the estimate always matches what actually runs.
+//  3. The kernel takes a compile-time SPLIT flag. v10 judge: the FP32-SIMT cases that
+//     never split got slower (a11 31.97 -> 35.94 ms, a09 +0.9, a10 +0.5 ms) because the
+//     runtime split logic changed the generated code (registers 239 -> 228 for the
+//     FP64-input variant). With SPLIT = false the kernel is the v9 kernel again.
 //
-// From v9: Tensor Core (FP16/BF16) -> FP32 SIMT -> Ozaki (INT8) -> FP64 SIMT.
-// PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides the path.
+// From v10: Tensor Core (FP16/BF16) -> FP32 SIMT (+split-K) -> Ozaki (INT8) -> FP64 SIMT.
+// PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides it.
 #include "gemm_device.cuh"
 #include <cmath>
 #include <cstdio>
@@ -43,7 +51,7 @@ constexpr int BDX = 16, BDY = 16, NT = BDX * BDY;   // 256 threads, same as v4
 constexpr int BK = 16;                               // k-steps per tile, same as v4
 constexpr int PAD = 4;                               // smem row padding, same as v4
 
-template <class T, class CT, int TM, int TN>
+template <class T, class CT, int TM, int TN, bool SPLIT>
 __global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, const T *B, void *C,
                                                int splits, int kper, double *P) {
     constexpr int BM = BDY * TM, BN = BDX * TN;
@@ -51,8 +59,10 @@ __global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, cons
     __shared__ CT As[BK][BM + PAD];
     __shared__ CT Bs[BK][BN + PAD];
     // split-K (v10): blockIdx.z = batch * splits + split; this block covers k in [kbeg, kend)
-    int b = blockIdx.z / splits, sp = blockIdx.z - b * splits;
-    int kbeg = sp * kper, kend = min(d.K, kbeg + kper);
+    // SPLIT = false compiles exactly the v9 kernel (whole K, direct epilogue)
+    int b, sp, kbeg, kend;
+    if constexpr (SPLIT) { b = blockIdx.z / splits; sp = blockIdx.z - b * splits; kbeg = sp * kper; kend = min(d.K, kbeg + kper); }
+    else                 { b = blockIdx.z; sp = 0; kbeg = 0; kend = d.K; }
     int tx = threadIdx.x, ty = threadIdx.y, tid = ty * BDX + tx;
     int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     const T *Ab = A + (int64_t)b * d.strideA;
@@ -130,7 +140,7 @@ __global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, cons
         for (int q = 0; q < TN; ++q) {
             int i = m0 + ty + BDY * p, j = n0 + tx + BDX * q;
             if (i >= d.M || j >= d.N) continue;
-            if (splits > 1) {                          // partial result, reduced by k_splitk_reduce
+            if constexpr (SPLIT) {                     // partial result, reduced by k_splitk_reduce
                 P[(((int64_t)b * splits + sp) * d.M + i) * d.N + j] = (double)acc[p][q];
                 continue;
             }
@@ -436,6 +446,22 @@ static bool fp64_fits_fp32(const pp_gemm_desc &d, const void *A, const void *B, 
     return mx < 1e37 && (mn == INFINITY || mn > 1e-30);
 }
 
+// split-K plan of the SIMT kernel (v10/v11): used by the dispatcher and the launcher
+static void simt_split_plan(const pp_gemm_desc &d, int BM, int BN, int *splits_out, int *kper_out) {
+    const int64_t tiles = (int64_t)((d.N + BN - 1) / BN) * ((d.M + BM - 1) / BM) * d.batch;
+    int splits = 1;
+    if (tiles * 4 < g_num_sms)                        // v11: only when the GPU would be mostly idle
+        splits = (int)std::min<int64_t>((2LL * g_num_sms + tiles - 1) / tiles, std::max(1, d.K / 256));
+    while (splits > 1 && (int64_t)d.batch * splits > 65535) --splits;
+    int kper = d.K;
+    if (splits > 1) {
+        kper = (int)(((d.K + splits - 1) / splits + BK - 1) / BK * BK);   // multiple of BK
+        splits = (d.K + kper - 1) / kper;                                   // no empty split
+    }
+    *splits_out = splits;
+    *kper_out = kper;
+}
+
 static const double OZ_C = 1.0;              // calibrated Ozaki error factor, no sqrt(K) (see header)
 static const double TC_C = 0.1;              // calibrated FP16-rounding factor of the TC path (see header)
 static double ozaki_est(int K, int S) { (void)K; return OZ_C * (S + 1) * std::ldexp(1.0, 3 - 7 * S); }
@@ -444,7 +470,10 @@ static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cud
     bool in16 = d.typeAB == PP_FP16 || d.typeAB == PP_BF16;
     double acc_err = ACC_C * std::sqrt((double)d.K) * std::ldexp(1.0, -24);   // FP32 accumulation (calibrated, v6)
     double est_tc = in16 ? acc_err : TC_C * 2 * std::ldexp(1.0, -11) + acc_err;   // + FP16 rounding (calibrated, v9)
-    double est_32 = acc_err + (d.typeAB == PP_FP64 ? 2 * std::ldexp(1.0, -24) : 0.0);
+    int sp32, kper32;                                                         // v11: FP32 SIMT chain length
+    simt_split_plan(d, BDY * 8, BDX * 8, &sp32, &kper32);
+    double acc_err32 = ACC_C * std::sqrt((double)kper32) * std::ldexp(1.0, -24);
+    double est_32 = acc_err32 + (d.typeAB == PP_FP64 ? 2 * std::ldexp(1.0, -24) : 0.0);
     double lim = SAFETY * d.tol;
     if (g_force) {
         if (!strncmp(g_force, "ozaki", 5)) {
@@ -536,23 +565,18 @@ static void launch_simt(const pp_gemm_desc &d, const void *A, const void *B, voi
     constexpr int BM = BDY * TM, BN = BDX * TN;
     dim3 block(BDX, BDY);
     const int64_t tiles = (int64_t)((d.N + BN - 1) / BN) * ((d.M + BM - 1) / BM) * d.batch;
-    // split-K (v10): too few tiles to fill the GPU -> split K
-    int splits = 1;
-    const int64_t target = 2LL * g_num_sms;
-    if (tiles < target) splits = (int)std::min<int64_t>((target + tiles - 1) / tiles, std::max(1, d.K / 256));
-    while (splits > 1 && (int64_t)d.batch * splits > 65535) --splits;
-    int kper = d.K;
+    int splits, kper;
+    simt_split_plan(d, BM, BN, &splits, &kper);          // same plan as the dispatcher used
     double *P = nullptr;
     if (splits > 1) {
-        kper = (int)(((d.K + splits - 1) / splits + BK - 1) / BK * BK);   // multiple of BK
-        splits = (d.K + kper - 1) / kper;                                   // no empty split
         P = (double *)ws_reserve((size_t)d.batch * splits * d.M * d.N * sizeof(double));
         if (!P) { splits = 1; kper = d.K; }
     }
     if (g_debug && splits > 1)
         fprintf(stderr, "[pp_gemm]   split-K: %d splits of %d k-steps (tiles=%lld)\n", splits, kper, (long long)tiles);
     dim3 grid((d.N + BN - 1) / BN, (d.M + BM - 1) / BM, d.batch * splits);
-    k_v5_gemm<T, CT, TM, TN><<<grid, block, 0, st>>>(d, (const T *)A, (const T *)B, C, splits, kper, P);
+    if (splits > 1) k_v5_gemm<T, CT, TM, TN, true><<<grid, block, 0, st>>>(d, (const T *)A, (const T *)B, C, splits, kper, P);
+    else            k_v5_gemm<T, CT, TM, TN, false><<<grid, block, 0, st>>>(d, (const T *)A, (const T *)B, C, 1, d.K, nullptr);
     if (splits > 1) {
         int64_t total = (int64_t)d.batch * d.M * d.N;
         int blocks = (int)std::min<int64_t>((total + 255) / 256, 32LL * g_num_sms);
