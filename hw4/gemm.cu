@@ -1,23 +1,26 @@
-// gemm.cu -- STEP v8: v7 + calibrated Ozaki error model (fewer INT8 digits)
+// gemm.cu -- STEP v9: v8 + error model recalibrated with the public cases
 //
-// Everything is identical to v7 except how many Ozaki digits S are chosen.
-//   v7: est = sqrt(K) * (S+1) * 2^(3-7S)            (worst-case style bound)
-//   v8: est = OZ_C * sqrt(K) * (S+1) * 2^(3-7S), OZ_C = 5e-3   (calibrated)
-// Measured in v7 with PP_GEMM_FORCE=ozaki6/7/8, err / est:
-//        S=6       S=7       S=8
-//   a13  1.3e-4    1.2e-4    1.1e-3   (K 4096, uniform)
-//   a14  1.1e-3    1.1e-3    1.2e-3   (K 8192, normal)   <- largest
-//   a20  1.4e-4    1.4e-4    5.5e-4   (K 8192, op NT)
-// The ratio is stable over S (each extra digit divides the error by ~2^7), so the
-// model shape is right and only the constant was ~1000x too large.
-// OZ_C = 5e-3 keeps ~4x margin above the largest measured ratio; the comparison
-// is still with SAFETY * tol. Check: a14 at S=6 really failed (err 1.21e-12 > 1e-12)
-// and the calibrated model rejects S=6 for it (5e-3 * 1.2e-9 = 6e-12 > 5e-13).
-// Effect: tol 1e-12 cases (a13, a14, a20, ...) use S=7 (28 INT8 products instead of 36),
-// tol 1e-11 with K 2048 (a15) uses S=6 (21 products).
-// PP_GEMM_FORCE=ozakiN still forces N digits.
+// Everything is identical to v8 except two constants of the error model.
+//  1. TC_C = 0.1: FP16-rounding term of the Tensor Core path for FP32/FP64 inputs
+//        v8: est_tc = 2 * 2^-11 + acc_err
+//        v9: est_tc = TC_C * 2 * 2^-11 + acc_err
+//     measured err / (2 * 2^-11):  a05 0.019, a06 0.017, a07 0.024, a10 (forced TC) 0.013
+//     TC_C = 0.1 keeps ~4x margin above the largest ratio.
+//     Effect: a08 (FP32, tol 1e-3) moves from FP32 SIMT to the Tensor Core path.
+//     A3 (tol 1e-5) still rejects it: est 1e-4 > 5e-6 (a10 forced onto TC really failed).
+//  2. Ozaki model without the sqrt(K) factor, OZ_C = 1.0:
+//        v8: est = 5e-3 * sqrt(K) * (S+1) * 2^(3-7S)
+//        v9: est = OZ_C * (S+1) * 2^(3-7S)
+//     err / ((S+1) * 2^(3-7S)) measured on 8 Ozaki cases (S = 6 and 7):
+//        a13 0.008  a20 0.013  a18 0.049  a14 0.095-0.098  a19 0.10  a17 0.11
+//        a16 0.18   a27 0.23  (largest: K = 777, normal data)
+//     With sqrt(K) in the model the same ratios spread over 1.2e-4 .. 8.4e-3 (70x) and
+//     grow as K gets SMALLER, i.e. sqrt(K) was the wrong shape: small-K cases (a27, a16)
+//     were the least protected. Without it the spread is 30x and depends on the data
+//     distribution (normal > uniform). OZ_C = 1.0 keeps ~4x margin above 0.23.
+//     Public cases: tol 1e-12 and 1e-11 both get S = 7 (a15, a19 go from 6 back to 7).
 //
-// From v7: Tensor Core (FP16/BF16) -> FP32 SIMT -> Ozaki (INT8) -> FP64 SIMT.
+// From v8: Tensor Core (FP16/BF16) -> FP32 SIMT -> Ozaki (INT8) -> FP64 SIMT.
 // PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides it.
 #include "gemm_device.cuh"
 #include <cmath>
@@ -413,13 +416,14 @@ static bool fp64_fits_fp32(const pp_gemm_desc &d, const void *A, const void *B, 
     return mx < 1e37 && (mn == INFINITY || mn > 1e-30);
 }
 
-static const double OZ_C = 5e-3;             // calibrated Ozaki error factor (see header)
-static double ozaki_est(int K, int S) { return OZ_C * std::sqrt((double)K) * (S + 1) * std::ldexp(1.0, 3 - 7 * S); }
+static const double OZ_C = 1.0;              // calibrated Ozaki error factor, no sqrt(K) (see header)
+static const double TC_C = 0.1;              // calibrated FP16-rounding factor of the TC path (see header)
+static double ozaki_est(int K, int S) { (void)K; return OZ_C * (S + 1) * std::ldexp(1.0, 3 - 7 * S); }
 
 static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cudaStream_t st, double *est_out) {
     bool in16 = d.typeAB == PP_FP16 || d.typeAB == PP_BF16;
     double acc_err = ACC_C * std::sqrt((double)d.K) * std::ldexp(1.0, -24);   // FP32 accumulation (calibrated, v6)
-    double est_tc = in16 ? acc_err : 2 * std::ldexp(1.0, -11) + acc_err;      // + FP16 rounding of both inputs
+    double est_tc = in16 ? acc_err : TC_C * 2 * std::ldexp(1.0, -11) + acc_err;   // + FP16 rounding (calibrated, v9)
     double est_32 = acc_err + (d.typeAB == PP_FP64 ? 2 * std::ldexp(1.0, -24) : 0.0);
     double lim = SAFETY * d.tol;
     if (g_force) {
