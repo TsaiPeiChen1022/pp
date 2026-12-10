@@ -1,27 +1,21 @@
-// gemm.cu -- STEP v11: v10 + split-K-aware error estimate (so a24 can actually use it)
+// gemm.cu -- STEP v12: v11 + float epilogue with 2-wide stores on the Tensor Core path
 //
-// v10 added split-K to the SIMT kernel, but a24 (FP32, tol 1e-5, M = N = 128,
-// K = 1048576) never reached it: the FP32 error estimate used the whole K,
-//     0.5 * sqrt(1048576) * 2^-24 = 3.1e-5 > 0.5 * tol = 5e-6,
-// so a24 went to the Ozaki path (S = 4), where 61% of the time is the digit pack.
-// v11 changes:
-//  1. The FP32 accumulation error depends on the length of each FP32 chain. With
-//     split-K, every block accumulates only kper values in FP32 and the partial sums
-//     are added in FP64, so the estimate uses kper instead of K:
-//        acc_err = ACC_C * sqrt(kper) * 2^-24
-//     (summing chunk errors: sqrt(sum_c e_c^2) <= ACC_C * sqrt(kper) * u * ||a|| ||b||).
-//     a24: kper = 3088 -> est 1.7e-6 <= 5e-6 -> FP32 SIMT with 340 splits.
-//  2. Split-K only when tiles * 4 < #SM (v10: tiles < 2 * #SM). Measured in v10:
-//     a21 (128 tiles, 3 splits) 2.00 -> 2.09 ms and a22 (256 tiles, 2 splits)
-//     23.36 -> 23.25 ms: no gain when the GPU is already ~full. Both go back to v9.
-// The split plan is computed once (simt_split_plan) and used by both the dispatcher
-// and the launcher, so the estimate always matches what actually runs.
-//  3. The kernel takes a compile-time SPLIT flag. v10 judge: the FP32-SIMT cases that
-//     never split got slower (a11 31.97 -> 35.94 ms, a09 +0.9, a10 +0.5 ms) because the
-//     runtime split logic changed the generated code (registers 239 -> 228 for the
-//     FP64-input variant). With SPLIT = false the kernel is the v9 kernel again.
+// Everything is identical to v11 except the epilogue of the Tensor Core kernel.
+// Target: a23 (BF16, 16384 x 16384 x 32, C in FP32): K = 32 means almost no math;
+// the kernel is dominated by writing 1 GiB of C (v11: 2.39 ms of a 2.7 ms limit,
+// ~450 GB/s of the 1792 GB/s peak).
+//   v11: every element: double math (alpha * ldexp(acc, s)), a switch on typeC,
+//        one 4-byte store at a time
+//   v12: typeC FP32 / FP16 / BF16: float math, alpha * 2^unscale folded into one
+//        float factor; FP32 C with beta = 0 and even ldc / strideC / 8-byte aligned
+//        base: the two neighbouring columns of an mma fragment are written with one
+//        8-byte float2 store (each 16x8 fragment row: 4 lanes x 8 B = one 32-byte sector)
+//        typeC FP64 keeps the v11 double epilogue.
+// Precision: this path is only used when tol >= ~2e-4 (FP16/BF16 inputs: whenever the
+// FP32 accumulation estimate allows it), far above float rounding of alpha (2^-24).
+// Also helps every other Tensor Core case (A1, A2, a26, A8).
 //
-// From v10: Tensor Core (FP16/BF16) -> FP32 SIMT (+split-K) -> Ozaki (INT8) -> FP64 SIMT.
+// From v11: Tensor Core (FP16/BF16) -> FP32 SIMT (+split-K) -> Ozaki (INT8) -> FP64 SIMT.
 // PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides it.
 #include "gemm_device.cuh"
 #include <cmath>
@@ -259,6 +253,26 @@ __global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_
 }
 
 // Tensor Core GEMM on packed operands: main loop from gemm_device.cuh, epilogue here.
+// ---- v12 epilogue helpers
+__device__ __forceinline__ float pow2f_exact(int s) {          // exact 2^s for s in [-126, 127]
+    if (s < -126 || s > 127) return ldexpf(1.0f, s);
+    return __int_as_float((127 + s) << 23);
+}
+__device__ __forceinline__ float load_as_float(const void *p, pp_dtype_t t, int64_t i) {
+    switch (t) {
+        case PP_FP16: return __half2float(((const __half *)p)[i]);
+        case PP_BF16: return __bfloat162float(((const __nv_bfloat16 *)p)[i]);
+        default:      return ((const float *)p)[i];
+    }
+}
+__device__ __forceinline__ void store_from_float(void *p, pp_dtype_t t, int64_t i, float v) {
+    switch (t) {
+        case PP_FP16: ((__half *)p)[i] = __float2half_rn(v); break;
+        case PP_BF16: ((__nv_bfloat16 *)p)[i] = __float2bfloat16_rn(v); break;
+        default:      ((float *)p)[i] = v; break;
+    }
+}
+
 template <class T>
 __global__ void __launch_bounds__(TcConfig::THREADS, 1)
 k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const unsigned long long *mxA,
@@ -269,18 +283,50 @@ k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const unsigned lo
     int b = blockIdx.z, m0 = blockIdx.y * Cfg::BM, n0 = blockIdx.x * Cfg::BN;
     tc_mainloop<T>(acc, smem, op, b, m0, n0, 0, op.kbpp);
     int unscale = -(scale_exp(mxA) + scale_exp(mxB));     // undo the pack scaling exactly
+
+    if (d.typeC == PP_FP64) {            // v11 epilogue, unchanged
+#pragma unroll
+        for (int i = 0; i < Cfg::MT; ++i)
+#pragma unroll
+            for (int j = 0; j < Cfg::NT; ++j)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    int gi = m0 + tc_acc_row(i, r), gj = n0 + tc_acc_col(j, r);
+                    if (gi >= d.M || gj >= d.N) continue;
+                    int64_t c_idx = (int64_t)b * d.strideC + (int64_t)gi * d.ldc + gj;
+                    double v = d.alpha * ldexp((double)acc[i][j][r], unscale);
+                    if (d.beta != 0.0) v += d.beta * load_as_double(C, d.typeC, c_idx);
+                    store_from_double(C, d.typeC, c_idx, v);
+                }
+        return;
+    }
+    // v12: float epilogue. alpha * 2^unscale is one float factor (2^unscale is exact).
+    const float a = (float)d.alpha * pow2f_exact(unscale);
+    const float bt = (float)d.beta;
+    const bool vec2 = d.typeC == PP_FP32 && d.beta == 0.0 && (d.ldc % 2 == 0) &&
+                      (d.strideC % 2 == 0) && (((uintptr_t)C & 7) == 0);
 #pragma unroll
     for (int i = 0; i < Cfg::MT; ++i)
 #pragma unroll
         for (int j = 0; j < Cfg::NT; ++j)
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                int gi = m0 + tc_acc_row(i, r), gj = n0 + tc_acc_col(j, r);
-                if (gi >= d.M || gj >= d.N) continue;
+            for (int h = 0; h < 2; ++h) {           // h: upper / lower 8 rows of the 16x8 fragment
+                int gi = m0 + tc_acc_row(i, 2 * h), gj = n0 + tc_acc_col(j, 2 * h);   // gj is even
+                if (gi >= d.M) continue;
                 int64_t c_idx = (int64_t)b * d.strideC + (int64_t)gi * d.ldc + gj;
-                double v = d.alpha * ldexp((double)acc[i][j][r], unscale);
-                if (d.beta != 0.0) v += d.beta * load_as_double(C, d.typeC, c_idx);
-                store_from_double(C, d.typeC, c_idx, v);
+                float v0 = a * acc[i][j][2 * h], v1 = a * acc[i][j][2 * h + 1];
+                if (vec2 && gj + 1 < d.N) {          // both columns in range: one 8-byte store
+                    *reinterpret_cast<float2 *>((float *)C + c_idx) = make_float2(v0, v1);
+                    continue;
+                }
+                if (gj < d.N) {
+                    if (d.beta != 0.0) v0 += bt * load_as_float(C, d.typeC, c_idx);
+                    store_from_float(C, d.typeC, c_idx, v0);
+                }
+                if (gj + 1 < d.N) {
+                    if (d.beta != 0.0) v1 += bt * load_as_float(C, d.typeC, c_idx + 1);
+                    store_from_float(C, d.typeC, c_idx + 1, v1);
+                }
             }
 }
 
