@@ -1,3 +1,10 @@
+// gemm.cu -- STEP v18: v17 + bigger INT8 block tile (256x128) for the Ozaki GEMM
+// v18 change (only this): k_oz_gemm is templated on the tile config. Big problems use
+//   TcConfigBig (256x128 block, 16 warps of 64x32, 3 stages, 90 KiB smem): each byte loaded
+//   from L2 feeds 85 instead of 64 MACs per row -> ~25% less L2->SM traffic.
+//   Small problems (not enough 256x128 tiles to fill the GPU twice) keep the 128x128 config.
+//   Needs the v18 gemm_device.cuh (TcCfg template). Compile with -DPP_OZ_BIG=0 to disable.
+// ---- v17 notes ----
 // gemm.cu -- STEP v17: v16 + block swizzle (grouped raster) for L2 reuse on the Tensor Core kernels
 // v17 change (only this): k_v6_tc and k_oz_gemm remap (blockIdx.x, blockIdx.y) so that
 //   PP_SWZ consecutive block-rows walk the columns together. The ~170 resident blocks then
@@ -330,6 +337,9 @@ __device__ __forceinline__ void store_from_float(void *p, pp_dtype_t t, int64_t 
 
 // v17: grouped raster. Linear launch order (x fastest) -> groups of PP_SWZ block-rows;
 // inside a group, go down the rows first, then to the next column.
+#ifndef PP_OZ_BIG
+#define PP_OZ_BIG 1
+#endif
 #ifndef PP_SWZ
 #define PP_SWZ 16
 #endif
@@ -495,28 +505,44 @@ struct OzEpi {
 };
 
 // One anti-diagonal: exact INT32 GEMM over the pair list, then scaled into FP64 W.
-__global__ void __launch_bounds__(TcConfig::THREADS, 1)
+template <class Cfg>     // v18: tile config is a template parameter
+__global__ void __launch_bounds__(Cfg::THREADS, 1)
 k_oz_gemm(const __grid_constant__ TcOperands op, const __grid_constant__ OzEpi ep, int kb_total) {
     extern __shared__ __align__(128) char smem[];
-    using Cfg = TcConfig;
     int z = blockIdx.z, b = z / ep.splits, sp = z - b * ep.splits;
     int bm, bn;
     tile_swizzle(bm, bn);                       // v17
     int m0 = bm * Cfg::BM, n0 = bn * Cfg::BN;
     int kb0 = (int)((int64_t)kb_total * sp / ep.splits), kb1 = (int)((int64_t)kb_total * (sp + 1) / ep.splits);
     int acc[Cfg::MT][Cfg::NT][4];
-    tc_mainloop<int8_t>(acc, smem, op, b, m0, n0, kb0, kb1);
+    tc_mainloop<int8_t, Cfg>(acc, smem, op, b, m0, n0, kb0, kb1);
     double *Wb = ep.W + ((int64_t)b * ep.splits + sp) * ep.Mp * ep.Np;
+    // v18: exact power-of-two scale computed once; the two adjacent columns of a fragment row
+    // are written as one double2 (Np is even, column index is even -> 16-byte aligned).
+    // The row pointer is computed once per 16-row strip; the asm barrier stops the compiler
+    // from hoisting all W loads of the block before the adds (that blew past 128 registers).
+    const double scale = ldexp(1.0, ep.pshift);
+    const int c0 = n0 + tc_acc_col<Cfg>(0, 0);
 #pragma unroll
     for (int i = 0; i < Cfg::MT; ++i)
 #pragma unroll
-        for (int j = 0; j < Cfg::NT; ++j)
+        for (int h = 0; h < 2; ++h) {
+            double *row = Wb + (int64_t)(m0 + tc_acc_row<Cfg>(i, 2 * h)) * ep.Np + c0;
+            double2 v[Cfg::NT];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                int64_t pi = (int64_t)(m0 + tc_acc_row(i, r)) * ep.Np + n0 + tc_acc_col(j, r);
-                double v = ldexp((double)acc[i][j][r], ep.pshift);
-                Wb[pi] = ep.accumulate ? Wb[pi] + v : v;
+            for (int j = 0; j < Cfg::NT; ++j)
+                v[j] = make_double2((double)acc[i][j][2 * h] * scale, (double)acc[i][j][2 * h + 1] * scale);
+            if (ep.accumulate) {
+#pragma unroll
+                for (int j = 0; j < Cfg::NT; ++j) {
+                    double2 o = *reinterpret_cast<const double2 *>(row + j * 8);
+                    v[j].x += o.x; v[j].y += o.y;
+                }
             }
+#pragma unroll
+            for (int j = 0; j < Cfg::NT; ++j) *reinterpret_cast<double2 *>(row + j * 8) = v[j];
+            asm volatile("" ::: "memory");
+        }
 }
 
 // C = alpha * 2^(eA_i + eB_j) * sum_splits W + beta * C
@@ -637,9 +663,14 @@ static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cud
 // Ozaki path. Returns false if the workspace is not available (caller falls back to FP64 SIMT).
 template <class TIN>
 static bool run_ozaki(const pp_gemm_desc &d, int S, const void *A, const void *B, void *C, cudaStream_t st) {
-    const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 64);
-    const int kbpp = Kp / TcConfig::BKB;                  // k-blocks (64 int8) per digit pair
-    const int64_t tiles = (int64_t)(Mp / 128) * (Np / 128) * d.batch;
+    // v18: big 256x128 tiles only if there are enough of them (>= 2 waves without split-K)
+    const int64_t big_tiles = (int64_t)rup(d.M, TcConfigBig::BM) / TcConfigBig::BM *
+                              (rup(d.N, TcConfigBig::BN) / TcConfigBig::BN) * d.batch;
+    const bool big = PP_OZ_BIG && big_tiles >= 2LL * g_num_sms;
+    const int BMo = big ? TcConfigBig::BM : TcConfig::BM, BNo = big ? TcConfigBig::BN : TcConfig::BN;
+    const int Mp = (int)rup(d.M, BMo), Np = (int)rup(d.N, BNo), Kp = (int)rup(d.K, 64);
+    const int kbpp = Kp / TcConfig::BKB;                  // k-blocks (64 int8) per digit pair (same BKB in both configs)
+    const int64_t tiles = (int64_t)(Mp / BMo) * (Np / BNo) * d.batch;
     // splits: enough blocks to fill the GPU, and INT32-safe (<= 2080 k-blocks = 133120 products per sum)
     int splits = 1;
     if (tiles < 2LL * g_num_sms) splits = (int)std::min<int64_t>(16, (2LL * g_num_sms + tiles - 1) / tiles);
@@ -685,8 +716,12 @@ static bool run_ozaki(const pp_gemm_desc &d, int S, const void *A, const void *B
         for (int sl = 0; sl <= dd; ++sl) { op.pa[sl] = (unsigned char)sl; op.pb[sl] = (unsigned char)(dd - sl); }
         ep.accumulate = dd > 0;
         ep.pshift = -7 * (dd + 2);
-        k_oz_gemm<<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch * splits), TcConfig::THREADS,
-                    TcConfig::SMEM_BYTES, st>>>(op, ep, op.npairs * kbpp);
+        if (big)
+            k_oz_gemm<TcConfigBig><<<dim3(Np / TcConfigBig::BN, Mp / TcConfigBig::BM, d.batch * splits),
+                                     TcConfigBig::THREADS, TcConfigBig::SMEM_BYTES, st>>>(op, ep, op.npairs * kbpp);
+        else
+            k_oz_gemm<TcConfig><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch * splits),
+                                  TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(op, ep, op.npairs * kbpp);
     }
     // 4. combine
     int64_t total = (int64_t)d.batch * d.M * d.N;
@@ -827,7 +862,8 @@ extern "C" int pp_gemm_init(void) {
     g_debug = dbg && atoi(dbg) != 0;
     g_force = getenv("PP_GEMM_FORCE");
     if (!g_range && cudaMalloc(&g_range, 4 * sizeof(unsigned long long)) != cudaSuccess) return 1;
-    cudaFuncSetAttribute(k_oz_gemm, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
+    cudaFuncSetAttribute(k_oz_gemm<TcConfig>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
+    cudaFuncSetAttribute(k_oz_gemm<TcConfigBig>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfigBig::SMEM_BYTES);
     int dev = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&g_num_sms, cudaDevAttrMultiProcessorCount, dev);
