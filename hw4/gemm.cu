@@ -1,58 +1,64 @@
-// gemm.cu -- STEP v4: v3 + prefetching the next tile into registers
+// gemm.cu -- STEP v5: a Tensor Core path (mma.sync, BF16/FP16 in, FP32 accumulate)
 //
-// Based on v3: 128x128 block tile, 8x8 outputs per thread, BK = 16 shared-memory
-// tiles, FP32 FMA, no packing, operands read in their original layout.
-// The ONLY change from v3: the global loads of tile t+1 are issued BEFORE the
-// FMAs of tile t, into registers (raw FP16/BF16 values, not yet converted), so
-// they travel while the block computes. After the compute + __syncthreads, the
-// registers are converted and written to shared memory.
-//   v3: load tile t -> wait -> store smem -> sync -> compute t -> sync
-//   v4: [loads of t+1 in flight] compute t -> sync -> store t+1 to smem -> sync
-// The values are kept in their original 16-bit type until they are stored:
-// converting them right after the load would make the thread wait for the data
-// immediately and destroy the overlap.
-// Every other input type falls back to the provided naive FP64 kernel.
+// New in v6: PATH_TC. The operands are first packed into K-contiguous, zero-padded
+// 16-bit buffers (M, N -> multiple of 128, K -> multiple of 32), then the
+// pipelined Tensor Core main loop ppg::tc_mainloop() of gemm_device.cuh computes
+// 128x128 tiles (8 warps, 64x32 per warp, mma.sync m16n8k16, 4-stage cp.async,
+// ldmatrix on padded smem rows).
+//   FP16 / BF16 inputs : packed in their own type (exact)            -> a01
+//   FP32 / FP64 inputs : scaled by a power of two so that max|x| < 2^14,
+//                        then rounded to FP16 (11-bit significand)    -> a05
+//                        (the scale is undone exactly in the epilogue)
+// The scale is computed on the GPU (one max|x| pass per operand), so the host
+// never waits for the data.
+//
+// Paths and error estimates (choose the first whose estimate <= SAFETY * tol):
+//   inputs FP16/BF16 : PATH_TC (exact inputs)  err ~ sqrt(K)*2^-23
+//                      else PATH_FP64
+//   inputs FP32/FP64 : PATH_TC (to FP16)       err ~ 2*2^-11 + sqrt(K)*2^-23
+//                      PATH_FP32 (v5 kernel)   err ~ sqrt(K)*2^-23 (+2^-23 for FP64,
+//                                              FP64 also needs the v5 range check)
+//                      PATH_FP64 (v5 kernel)
+// PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64 overrides it.
 #include "gemm_device.cuh"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <type_traits>
 
 using namespace ppg;
 
-// ---------------------------------------------------------------- naive fallback (provided code)
-__global__ void naive_gemm_kernel(pp_gemm_desc d, const void *A, const void *B, void *C) {
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    int i = blockIdx.y * blockDim.y + threadIdx.y;
-    int b = blockIdx.z;
-    if (i >= d.M || j >= d.N) return;
-    int64_t a_off = (int64_t)b * d.strideA + (d.opA == PP_OP_N ? (int64_t)i * d.lda : i);
-    int64_t a_step = d.opA == PP_OP_N ? 1 : d.lda;
-    int64_t b_off = (int64_t)b * d.strideB + (d.opB == PP_OP_N ? j : (int64_t)j * d.ldb);
-    int64_t b_step = d.opB == PP_OP_N ? d.ldb : 1;
-    double acc = ppg::dot_fp64(A, B, d.typeAB, d.K, a_off, a_step, b_off, b_step);
-    int64_t c_idx = (int64_t)b * d.strideC + (int64_t)i * d.ldc + j;
-    double r = d.alpha * acc;
-    if (d.beta != 0.0) r += d.beta * ppg::load_as_double(C, d.typeC, c_idx);
-    ppg::store_from_double(C, d.typeC, c_idx, r);
-}
+// ---------------------------------------------------------------- conversion helper
+template <class CT, class T> __device__ __forceinline__ CT cvt(T v);
+template <> __device__ __forceinline__ float cvt<float, __half>(__half v) { return __half2float(v); }
+template <> __device__ __forceinline__ float cvt<float, __nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+template <> __device__ __forceinline__ float cvt<float, float>(float v) { return v; }
+template <> __device__ __forceinline__ float cvt<float, double>(double v) { return (float)v; }
+template <> __device__ __forceinline__ double cvt<double, __half>(__half v) { return (double)__half2float(v); }
+template <> __device__ __forceinline__ double cvt<double, __nv_bfloat16>(__nv_bfloat16 v) { return (double)__bfloat162float(v); }
+template <> __device__ __forceinline__ double cvt<double, float>(float v) { return (double)v; }
+template <> __device__ __forceinline__ double cvt<double, double>(double v) { return v; }
 
-// ---------------------------------------------------------------- STEP v4 kernel
-constexpr int TM = 8, TN = 8;            // outputs per thread (rows x cols), same as v3
-constexpr int BDX = 16, BDY = 16;        // threads per block, same as v3
-constexpr int BM = BDY * TM, BN = BDX * TN;   // 128 x 128 block tile, same as v3
-constexpr int BK = 16;                   // k-steps per shared-memory tile, same as v3
-constexpr int PAD = 4;                   // smem row padding (floats), same as v3
-constexpr int NT = BDX * BDY;
-constexpr int LA = BM * BK / NT;         // elements of A each thread loads per tile (8)
-constexpr int LB = BN * BK / NT;         // elements of B each thread loads per tile (8)
+__device__ __forceinline__ float fma_ct(float a, float b, float c) { return fmaf(a, b, c); }
+__device__ __forceinline__ double fma_ct(double a, double b, double c) { return fma(a, b, c); }
 
-template <class T>
-__global__ void __launch_bounds__(NT) k_v4_prefetch(pp_gemm_desc d, const T *A, const T *B, void *C) {
-    __shared__ float As[BK][BM + PAD];   // As[k][i] = op(A)(m0 + i, k0 + k)
-    __shared__ float Bs[BK][BN + PAD];   // Bs[k][j] = op(B)(k0 + k, n0 + j)
+// ---------------------------------------------------------------- GEMM kernel (v4, templated)
+constexpr int BDX = 16, BDY = 16, NT = BDX * BDY;   // 256 threads, same as v4
+constexpr int BK = 16;                               // k-steps per tile, same as v4
+constexpr int PAD = 4;                               // smem row padding, same as v4
+
+template <class T, class CT, int TM, int TN>
+__global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, const T *B, void *C) {
+    constexpr int BM = BDY * TM, BN = BDX * TN;
+    constexpr int LA = BM * BK / NT, LB = BN * BK / NT;
+    __shared__ CT As[BK][BM + PAD];
+    __shared__ CT Bs[BK][BN + PAD];
     int tx = threadIdx.x, ty = threadIdx.y, tid = ty * BDX + tx, b = blockIdx.z;
     int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     const T *Ab = A + (int64_t)b * d.strideA;
     const T *Bb = B + (int64_t)b * d.strideB;
 
-    // tile coordinates this thread is responsible for (same mapping as v3)
     int ai[LA], ak[LA], bj[LB], bk[LB];
 #pragma unroll
     for (int t = 0; t < LA; ++t) {
@@ -65,11 +71,8 @@ __global__ void __launch_bounds__(NT) k_v4_prefetch(pp_gemm_desc d, const T *A, 
         if (d.opB == PP_OP_N) { bk[t] = e / BN; bj[t] = e % BN; } else { bj[t] = e / BK; bk[t] = e % BK; }
     }
 
-    T ra[LA], rb[LB];                    // prefetch registers (raw 16-bit values)
-    T zero;
-    *reinterpret_cast<unsigned short *>(&zero) = 0;
-
-    // issue the global loads of the tile starting at k0 (no conversion here)
+    T ra[LA], rb[LB];                       // prefetch registers (raw input values)
+    const T zero = static_cast<T>(0.0f);
     auto load_regs = [&](int k0) {
 #pragma unroll
         for (int t = 0; t < LA; ++t) {
@@ -84,26 +87,28 @@ __global__ void __launch_bounds__(NT) k_v4_prefetch(pp_gemm_desc d, const T *A, 
                         ? (d.opB == PP_OP_N ? Bb[(int64_t)gk * d.ldb + gj] : Bb[(int64_t)gj * d.ldb + gk]) : zero;
         }
     };
-    // convert and write the prefetched values to shared memory
     auto store_smem = [&]() {
 #pragma unroll
-        for (int t = 0; t < LA; ++t) As[ak[t]][ai[t]] = to_float(ra[t]);
+        for (int t = 0; t < LA; ++t) As[ak[t]][ai[t]] = cvt<CT>(ra[t]);
 #pragma unroll
-        for (int t = 0; t < LB; ++t) Bs[bk[t]][bj[t]] = to_float(rb[t]);
+        for (int t = 0; t < LB; ++t) Bs[bk[t]][bj[t]] = cvt<CT>(rb[t]);
     };
 
-    float acc[TM][TN] = {};
+    CT acc[TM][TN];
+#pragma unroll
+    for (int p = 0; p < TM; ++p)
+#pragma unroll
+        for (int q = 0; q < TN; ++q) acc[p][q] = 0;
+
     load_regs(0);
     store_smem();
     __syncthreads();
     for (int k0 = 0; k0 < d.K; k0 += BK) {
         bool more = k0 + BK < d.K;
-        if (more) load_regs(k0 + BK);    // in flight during the FMAs below
-
-        // ---- compute BK k-steps from shared memory (same as v3)
+        if (more) load_regs(k0 + BK);
 #pragma unroll
         for (int k = 0; k < BK; ++k) {
-            float a[TM], bb[TN];
+            CT a[TM], bb[TN];
 #pragma unroll
             for (int p = 0; p < TM; ++p) a[p] = As[k][ty + BDY * p];
 #pragma unroll
@@ -111,16 +116,15 @@ __global__ void __launch_bounds__(NT) k_v4_prefetch(pp_gemm_desc d, const T *A, 
 #pragma unroll
             for (int p = 0; p < TM; ++p)
 #pragma unroll
-                for (int q = 0; q < TN; ++q) acc[p][q] = fmaf(a[p], bb[q], acc[p][q]);
+                for (int q = 0; q < TN; ++q) acc[p][q] = fma_ct(a[p], bb[q], acc[p][q]);
         }
-        __syncthreads();                 // everyone is done reading this tile
+        __syncthreads();
         if (more) {
-            store_smem();                // the loads have (mostly) arrived by now
+            store_smem();
             __syncthreads();
         }
     }
 
-    // epilogue (same as v3): C = alpha * acc + beta * C
 #pragma unroll
     for (int p = 0; p < TM; ++p)
 #pragma unroll
@@ -134,25 +138,270 @@ __global__ void __launch_bounds__(NT) k_v4_prefetch(pp_gemm_desc d, const T *A, 
         }
 }
 
-// ---------------------------------------------------------------- host
-extern "C" int pp_gemm_init(void) { return 0; }
+// ---------------------------------------------------------------- range check (FP64 inputs only)
+// max |x| and min nonzero |x| over the logical op(X) matrix of every batch.
+// Non-negative doubles compare like their bit patterns, so integer atomics work.
+__global__ void k_range(const double *X, int R, int Kc, int64_t ld, int64_t stride, int batch,
+                        unsigned long long *out_max, unsigned long long *out_minnz) {
+    // X is stored as R rows of Kc contiguous elements (row pitch ld): the layout does not matter for max/min.
+    unsigned long long mx = 0ull, mn = 0x7FF0000000000000ull;   // mn starts at +inf
+    int64_t per = (int64_t)R * Kc, total = per * batch;
+    for (int64_t t = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; t < total; t += (int64_t)gridDim.x * blockDim.x) {
+        int64_t bb = t / per, r = (t % per) / Kc, c = t % Kc;
+        double v = fabs(X[bb * stride + r * ld + c]);
+        unsigned long long u = (unsigned long long)__double_as_longlong(v);
+        if (u > mx) mx = u;
+        if (v != 0.0 && u < mn) mn = u;
+    }
+    for (int o = 16; o; o >>= 1) {
+        unsigned long long a = __shfl_xor_sync(0xffffffff, mx, o), c = __shfl_xor_sync(0xffffffff, mn, o);
+        mx = a > mx ? a : mx;
+        mn = c < mn ? c : mn;
+    }
+    if ((threadIdx.x & 31) == 0) { atomicMax(out_max, mx); atomicMin(out_minnz, mn); }
+}
+
+
+// ---------------------------------------------------------------- Tensor Core path: helpers
+static inline int64_t rup(int64_t x, int64_t m) { return (x + m - 1) / m * m; }
+
+// max |x| over the stored matrix (rows x cols, row pitch ld) of every batch, as double bits
+template <class T>
+__global__ void k_absmax(const T *X, int rows, int cols, int64_t ld, int64_t stride, int batch,
+                         unsigned long long *out) {
+    unsigned long long mx = 0ull;
+    int64_t per = (int64_t)rows * cols, total = per * batch;
+    for (int64_t t = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; t < total; t += (int64_t)gridDim.x * blockDim.x) {
+        int64_t bb = t / per, r = (t % per) / cols, c = t % cols;
+        double v = fabs(cvt<double>(X[bb * stride + r * ld + c]));
+        unsigned long long u = (unsigned long long)__double_as_longlong(v);
+        mx = u > mx ? u : mx;
+    }
+    for (int o = 16; o; o >>= 1) {
+        unsigned long long a = __shfl_xor_sync(0xffffffff, mx, o);
+        mx = a > mx ? a : mx;
+    }
+    if ((threadIdx.x & 31) == 0) atomicMax(out, mx);
+}
+
+// power-of-two exponent s such that max|x| * 2^s < 2^14 (0 if there is no scaling)
+__device__ __forceinline__ int scale_exp(const unsigned long long *mx_bits) {
+    if (!mx_bits) return 0;
+    double mx = __longlong_as_double((long long)*mx_bits);
+    if (!(mx > 0.0)) return 0;
+    int e;
+    frexp(mx, &e);                        // mx < 2^e
+    return 14 - e;
+}
+
+template <class TO> __device__ __forceinline__ TO to16(double v);
+template <> __device__ __forceinline__ __half to16<__half>(double v) { return __double2half(v); }
+template <> __device__ __forceinline__ __nv_bfloat16 to16<__nv_bfloat16>(double v) { return __double2bfloat16(v); }
+
+// Pack logical X(r, k) = X[r*sr + k*sk] into out[b][Rp][Kp] (K contiguous, zero padded),
+// multiplied by 2^s (s from scale_exp; exact) and rounded to TO.
+template <class TI, class TO>
+__global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
+                       const unsigned long long *mx_bits, TO *out, int Rp, int Kp) {
+    __shared__ double t[32][33];
+    int b = blockIdx.z;
+    const TI *Xb = X + (int64_t)b * sbatch;
+    int r0 = blockIdx.y * 32, k0 = blockIdx.x * 32, tx = threadIdx.x, ty = threadIdx.y;
+    if (sk == 1 || sr != 1) {            // coalesced along k
+        for (int i = 0; i < 4; ++i) {
+            int r = r0 + ty + 8 * i, k = k0 + tx;
+            t[ty + 8 * i][tx] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+        }
+    } else {                             // coalesced along r
+        for (int i = 0; i < 4; ++i) {
+            int r = r0 + tx, k = k0 + ty + 8 * i;
+            t[tx][ty + 8 * i] = (r < R && k < K) ? cvt<double>(Xb[(int64_t)r * sr + (int64_t)k * sk]) : 0.0;
+        }
+    }
+    __syncthreads();
+    int s = scale_exp(mx_bits);
+    for (int i = 0; i < 4; ++i) {
+        int rr = ty + 8 * i;
+        out[(int64_t)b * Rp * Kp + (int64_t)(r0 + rr) * Kp + k0 + tx] = to16<TO>(ldexp(t[rr][tx], s));
+    }
+}
+
+// Tensor Core GEMM on packed operands: main loop from gemm_device.cuh, epilogue here.
+template <class T>
+__global__ void __launch_bounds__(TcConfig::THREADS, 1)
+k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const unsigned long long *mxA,
+        const unsigned long long *mxB, void *C) {
+    extern __shared__ __align__(128) char smem[];
+    using Cfg = TcConfig;
+    float acc[Cfg::MT][Cfg::NT][4];
+    int b = blockIdx.z, m0 = blockIdx.y * Cfg::BM, n0 = blockIdx.x * Cfg::BN;
+    tc_mainloop<T>(acc, smem, op, b, m0, n0, 0, op.kbpp);
+    int unscale = -(scale_exp(mxA) + scale_exp(mxB));     // undo the pack scaling exactly
+#pragma unroll
+    for (int i = 0; i < Cfg::MT; ++i)
+#pragma unroll
+        for (int j = 0; j < Cfg::NT; ++j)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int gi = m0 + tc_acc_row(i, r), gj = n0 + tc_acc_col(j, r);
+                if (gi >= d.M || gj >= d.N) continue;
+                int64_t c_idx = (int64_t)b * d.strideC + (int64_t)gi * d.ldc + gj;
+                double v = d.alpha * ldexp((double)acc[i][j][r], unscale);
+                if (d.beta != 0.0) v += d.beta * load_as_double(C, d.typeC, c_idx);
+                store_from_double(C, d.typeC, c_idx, v);
+            }
+}
+
+// ---------------------------------------------------------------- host: workspace
+static char *g_ws = nullptr;
+static size_t g_ws_cap = 0;
+static const size_t WS_LIMIT = (size_t)3500 << 20;
+static char *ws_reserve(size_t bytes) {
+    if (bytes > WS_LIMIT) return nullptr;
+    if (bytes <= g_ws_cap) return g_ws;
+    if (g_ws) cudaFree(g_ws);
+    g_ws = nullptr; g_ws_cap = 0;
+    if (cudaMalloc(&g_ws, bytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+    g_ws_cap = bytes;
+    return g_ws;
+}
+
+// ---------------------------------------------------------------- host: dispatcher
+enum Path { PATH_FP32 = 0, PATH_FP64 = 1, PATH_TC = 2 };
+static const char *path_name[] = {"fp32-simt", "fp64-simt", "tensor-core"};
+static const double SAFETY = 0.5;            // a path is allowed if err_est <= SAFETY * tol
+static unsigned long long *g_range = nullptr; // [0] max, [1] min-nonzero (v5 check); [2] maxA, [3] maxB (TC scale)
+static int g_debug = 0;
+static const char *g_force = nullptr;
+
+static bool fp64_fits_fp32(const pp_gemm_desc &d, const void *A, const void *B, cudaStream_t st) {
+    unsigned long long init[2] = {0ull, 0x7FF0000000000000ull};
+    cudaMemcpyAsync(g_range, init, sizeof(init), cudaMemcpyHostToDevice, st);
+    int ra = d.opA == PP_OP_N ? d.M : d.K, ca = d.opA == PP_OP_N ? d.K : d.M;
+    int rb = d.opB == PP_OP_N ? d.K : d.N, cb = d.opB == PP_OP_N ? d.N : d.K;
+    k_range<<<1024, 256, 0, st>>>((const double *)A, ra, ca, d.lda, d.strideA, d.batch, g_range, g_range + 1);
+    k_range<<<1024, 256, 0, st>>>((const double *)B, rb, cb, d.ldb, d.strideB, d.batch, g_range, g_range + 1);
+    unsigned long long res[2];
+    cudaMemcpyAsync(res, g_range, sizeof(res), cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    double mx, mn;
+    memcpy(&mx, &res[0], 8);
+    memcpy(&mn, &res[1], 8);
+    return mx < 1e37 && (mn == INFINITY || mn > 1e-30);
+}
+
+static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cudaStream_t st, double *est_out) {
+    bool in16 = d.typeAB == PP_FP16 || d.typeAB == PP_BF16;
+    double acc_err = std::sqrt((double)d.K) * std::ldexp(1.0, -23);      // FP32 accumulation
+    double est_tc = in16 ? acc_err : 2 * std::ldexp(1.0, -11) + acc_err; // + FP16 rounding of both inputs
+    double est_32 = acc_err + (d.typeAB == PP_FP64 ? std::ldexp(1.0, -23) : 0.0);
+    double lim = SAFETY * d.tol;
+    if (g_force) {
+        Path p = !strcmp(g_force, "fp64") ? PATH_FP64 : (!strcmp(g_force, "fp32") ? PATH_FP32 : PATH_TC);
+        *est_out = p == PATH_TC ? est_tc : (p == PATH_FP32 ? est_32 : 0.0);
+        return p;
+    }
+    if (est_tc <= lim) { *est_out = est_tc; return PATH_TC; }
+    if (!in16 && est_32 <= lim && (d.typeAB == PP_FP32 || fp64_fits_fp32(d, A, B, st))) {
+        *est_out = est_32;
+        return PATH_FP32;
+    }
+    *est_out = 0.0;
+    return PATH_FP64;
+}
+
+template <class T, class CT, int TM, int TN>
+static void launch_simt(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
+    constexpr int BM = BDY * TM, BN = BDX * TN;
+    dim3 block(BDX, BDY);
+    dim3 grid((d.N + BN - 1) / BN, (d.M + BM - 1) / BM, d.batch);
+    k_v5_gemm<T, CT, TM, TN><<<grid, block, 0, st>>>(d, (const T *)A, (const T *)B, C);
+}
+
+// Returns false if the workspace is not available (caller falls back to SIMT).
+template <class TI, class TO>
+static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
+    const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
+    const int64_t bA = (int64_t)Mp * Kp, bB = (int64_t)Np * Kp;      // elements per batch
+    char *ws = ws_reserve((size_t)d.batch * (bA + bB) * sizeof(TO));
+    if (!ws) return false;
+    TO *Ap = (TO *)ws, *Bp = Ap + (size_t)d.batch * bA;
+    const bool scaled = !(std::is_same<TI, TO>::value);              // FP32/FP64 -> FP16
+    unsigned long long *mxA = scaled ? g_range + 2 : nullptr, *mxB = scaled ? g_range + 3 : nullptr;
+    if (scaled) {
+        cudaMemsetAsync(g_range + 2, 0, 2 * sizeof(unsigned long long), st);
+        int ra = d.opA == PP_OP_N ? d.M : d.K, ca = d.opA == PP_OP_N ? d.K : d.M;
+        int rb = d.opB == PP_OP_N ? d.K : d.N, cb = d.opB == PP_OP_N ? d.N : d.K;
+        k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)A, ra, ca, d.lda, d.strideA, d.batch, mxA);
+        k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)B, rb, cb, d.ldb, d.strideB, d.batch, mxB);
+    }
+    // logical views: op(A)(i,k) and op(B)^T(j,k)
+    int64_t asr = d.opA == PP_OP_N ? d.lda : 1, ask = d.opA == PP_OP_N ? 1 : d.lda;
+    int64_t bsr = d.opB == PP_OP_N ? 1 : d.ldb, bsk = d.opB == PP_OP_N ? d.ldb : 1;
+    k_pack<TI, TO><<<dim3(Kp / 32, Mp / 32, d.batch), dim3(32, 8), 0, st>>>(
+        (const TI *)A, d.M, d.K, asr, ask, d.strideA, mxA, Ap, Mp, Kp);
+    k_pack<TI, TO><<<dim3(Kp / 32, Np / 32, d.batch), dim3(32, 8), 0, st>>>(
+        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, mxB, Bp, Np, Kp);
+
+    TcOperands op = {};
+    op.A = (const char *)Ap; op.B = (const char *)Bp;
+    op.pitchA = op.pitchB = (int64_t)Kp * sizeof(TO);
+    op.batchA = bA * sizeof(TO); op.batchB = bB * sizeof(TO);
+    op.kbpp = (int)(op.pitchA / TcConfig::BKB);
+    op.npairs = 1;
+    k_v6_tc<TO><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(
+        op, d, mxA, mxB, C);
+    return true;
+}
+
+template <class T>
+static void run_simt(Path p, const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
+    if (p == PATH_FP32) launch_simt<T, float, 8, 8>(d, A, B, C, st);
+    else                launch_simt<T, double, 4, 4>(d, A, B, C, st);
+}
+
+extern "C" int pp_gemm_init(void) {
+    const char *dbg = getenv("PP_GEMM_DEBUG");
+    g_debug = dbg && atoi(dbg) != 0;
+    g_force = getenv("PP_GEMM_FORCE");
+    if (!g_range && cudaMalloc(&g_range, 4 * sizeof(unsigned long long)) != cudaSuccess) return 1;
+    cudaFuncSetAttribute(k_v6_tc<__half>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
+    cudaFuncSetAttribute(k_v6_tc<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
+    return 0;
+}
 
 extern "C" int pp_gemm(const pp_gemm_desc *desc, const void *A, const void *B, void *C, cudaStream_t stream) {
     pp_gemm_desc d = *desc;
     if (d.batch <= 1) { d.batch = 1; d.strideA = d.strideB = d.strideC = 0; }
-    if (d.typeAB == PP_FP16 || d.typeAB == PP_BF16) {
-        dim3 block(BDX, BDY);
-        dim3 grid((d.N + BN - 1) / BN, (d.M + BM - 1) / BM, d.batch);
-        if (d.typeAB == PP_FP16)
-            k_v4_prefetch<__half><<<grid, block, 0, stream>>>(d, (const __half *)A, (const __half *)B, C);
-        else
-            k_v4_prefetch<__nv_bfloat16><<<grid, block, 0, stream>>>(d, (const __nv_bfloat16 *)A, (const __nv_bfloat16 *)B, C);
-    } else {
-        dim3 block(16, 16);
-        dim3 grid((d.N + 15) / 16, (d.M + 15) / 16, d.batch);
-        naive_gemm_kernel<<<grid, block, 0, stream>>>(d, A, B, C);
+    if (!g_range && pp_gemm_init() != 0) return 1;
+    double est;
+    Path p = choose_path(d, A, B, stream, &est);
+    if (p == PATH_TC) {
+        bool ok = false;
+        switch (d.typeAB) {
+            case PP_FP16: ok = run_tc<__half, __half>(d, A, B, C, stream); break;
+            case PP_BF16: ok = run_tc<__nv_bfloat16, __nv_bfloat16>(d, A, B, C, stream); break;
+            case PP_FP32: ok = run_tc<float, __half>(d, A, B, C, stream); break;
+            default:      ok = run_tc<double, __half>(d, A, B, C, stream); break;
+        }
+        if (!ok) p = (d.typeAB == PP_FP64) ? PATH_FP64 : PATH_FP32;   // no workspace: SIMT fallback
+    }
+    if (g_debug)
+        fprintf(stderr, "[pp_gemm] M=%d N=%d K=%d batch=%d typeAB=%d typeC=%d tol=%.1e est=%.1e -> %s\n",
+                d.M, d.N, d.K, d.batch, d.typeAB, d.typeC, d.tol, est, path_name[p]);
+    if (p != PATH_TC) {
+        switch (d.typeAB) {
+            case PP_FP16: run_simt<__half>(p, d, A, B, C, stream); break;
+            case PP_BF16: run_simt<__nv_bfloat16>(p, d, A, B, C, stream); break;
+            case PP_FP32: run_simt<float>(p, d, A, B, C, stream); break;
+            default:      run_simt<double>(p, d, A, B, C, stream); break;
+        }
     }
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
-extern "C" void pp_gemm_finalize(void) {}
+extern "C" void pp_gemm_finalize(void) {
+    if (g_range) cudaFree(g_range);
+    if (g_ws) cudaFree(g_ws);
+    g_range = nullptr; g_ws = nullptr; g_ws_cap = 0;
+}
