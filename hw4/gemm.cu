@@ -1,23 +1,23 @@
-// gemm.cu -- STEP v14: v13 + FP32-level accuracy on Tensor Cores (two FP16 slices)
+// gemm.cu -- STEP v15: v14 + per-row / per-column scaling on the Tensor Core paths
 //
-// Everything from v13 is unchanged. New: PATH_TC2 for FP32/FP64 inputs whose tol is
-// too tight for one FP16 rounding but loose enough for FP32-level accuracy (A3, e.g.
-// a09-a12 with tol 1e-5), on compute-bound shapes (M, N >= 1024).
-// Spec 3.6 asks "whether the answer changes for FP32-level accuracy". It does:
-//   FP64 level: INT8 is 524x faster than FP64, 28 products still win by far (Ozaki).
-//   FP32 level: FP16 Tensor Cores are only 2x faster than FP32 cores (209.5 vs 104.8),
-//               so splitting pays only if very few products are needed.
-// Split (after the same power-of-two scaling as the 1-slice TC path, max|x| < 2^14):
-//     hi = fp16(x),  lo = fp16(x - hi)        x = hi + lo + O(2^-22 |x|)
-//     A B^T ~= Ahi Bhi^T + Ahi Blo^T + Alo Bhi^T     (Alo Blo^T ~ 2^-22, dropped)
-// The 3 products run as one long-K loop of tc_mainloop (pair list), small terms first,
-// into one FP32 accumulator; the epilogue undoes the scaling (v12 float epilogue).
-// Error estimate: TC_C * 3 * 2^-22 + ACC_C * sqrt(K) * 2^-24 (the accumulation error is
-// dominated by the hi*hi pass of length K; the lo passes add values ~2^-11 smaller).
-// Cost: 3 Tensor Core products + max|x| pass + 2-slice pack.
-// Also: k_v6_tc now loops over npairs * kbpp k-blocks (npairs = 1 everywhere else).
+// v14 judge: a12 (FP32, tol 1e-5, distA = outer(uniform(-1,1), 20)) was WRONG on the new
+// 2-slice FP16 path: max err 6.2e-2.  Cause (spec 3.6: "make sure the values actually
+// fit in the format you choose"): v5..v14 scaled the WHOLE matrix by one power of two
+// so that its max is < 2^14. With row scale factors spanning many decades, the small
+// rows end up below FP16's range (zero / subnormal), while the judge measures the error
+// relative to each row's own norm (spec 3.3) -> huge relative error on those rows.
+// Ozaki was never affected: it already scales every row separately.
+// v15: both Tensor Core paths that convert FP32/FP64 to FP16 (1 slice and 2 slices)
+//   use one power-of-two exponent per row of op(A) and per column of op(B)
+//   (k_oz_rowexp, the same pass the Ozaki path uses; replaces the global max pass):
+//     x' = x * 2^(14 - e_row),  max_k |x'| < 2^14 in every row
+//   and the epilogue undoes 2^-(sA_i + sB_j) per element with ldexpf (exact, also when
+//   the result is subnormal).
+// What is left below FP16's range is < 2^-24 absolute after scaling, i.e. < 2^-38 of the
+// row max <= the row norm: negligible for the judge's error measure.
+// Native FP16/BF16 inputs are not scaled (unchanged).
 //
-// From v13: Tensor Core -> Tensor Core x2 (new) -> FP32 SIMT (+split-K) -> Ozaki -> FP64 SIMT.
+// From v14: Tensor Core -> Tensor Core x2 -> FP32 SIMT (+split-K) -> Ozaki -> FP64 SIMT.
 // PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|tc2|fp32|fp64|ozakiN overrides it.
 #include "gemm_device.cuh"
 #include <cmath>
@@ -222,6 +222,13 @@ __device__ __forceinline__ int scale_exp(const unsigned long long *mx_bits) {
     return 14 - e;
 }
 
+// v15: per-row shift s = 14 - e (max |x| < 2^e in that row); 0 when not scaled / all-zero row
+__device__ __forceinline__ int row_shift(const int *exps, int64_t idx) {
+    if (!exps) return 0;
+    int e = exps[idx];
+    return e < -4000 ? 0 : 14 - e;
+}
+
 template <class TO> __device__ __forceinline__ TO to16(double v);
 template <> __device__ __forceinline__ __half to16<__half>(double v) { return __double2half(v); }
 template <> __device__ __forceinline__ __nv_bfloat16 to16<__nv_bfloat16>(double v) { return __double2bfloat16(v); }
@@ -230,7 +237,7 @@ template <> __device__ __forceinline__ __nv_bfloat16 to16<__nv_bfloat16>(double 
 // multiplied by 2^s (s from scale_exp; exact) and rounded to TO.
 template <class TI, class TO>
 __global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
-                       const unsigned long long *mx_bits, TO *out, int Rp, int Kp) {
+                       const int *exps, TO *out, int Rp, int Kp) {
     __shared__ double t[32][33];
     int b = blockIdx.z;
     const TI *Xb = X + (int64_t)b * sbatch;
@@ -247,9 +254,9 @@ __global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_
         }
     }
     __syncthreads();
-    int s = scale_exp(mx_bits);
     for (int i = 0; i < 4; ++i) {
         int rr = ty + 8 * i;
+        int s = row_shift(exps, (int64_t)b * Rp + r0 + rr);           // v15: per row
         out[(int64_t)b * Rp * Kp + (int64_t)(r0 + rr) * Kp + k0 + tx] = to16<TO>(ldexp(t[rr][tx], s));
     }
 }
@@ -258,7 +265,7 @@ __global__ void k_pack(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_
 // out[0][b][Rp][Kp] = hi, out[1][b][Rp][Kp] = lo (slice_elems apart).
 template <class TI>
 __global__ void k_pack2(const TI *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
-                        const unsigned long long *mx_bits, __half *out, int Rp, int Kp, int64_t slice_elems) {
+                        const int *exps, __half *out, int Rp, int Kp, int64_t slice_elems) {
     __shared__ double t[32][33];
     int b = blockIdx.z;
     const TI *Xb = X + (int64_t)b * sbatch;
@@ -275,9 +282,9 @@ __global__ void k_pack2(const TI *X, int R, int K, int64_t sr, int64_t sk, int64
         }
     }
     __syncthreads();
-    int s = scale_exp(mx_bits);
     for (int i = 0; i < 4; ++i) {
         int rr = ty + 8 * i;
+        int s = row_shift(exps, (int64_t)b * Rp + r0 + rr);           // v15: per row
         double x = ldexp(t[rr][tx], s);                      // exact
         __half hi = __double2half(x);
         __half lo = __double2half(x - (double)__half2float(hi));   // residual is exact in double
@@ -310,14 +317,14 @@ __device__ __forceinline__ void store_from_float(void *p, pp_dtype_t t, int64_t 
 
 template <class T>
 __global__ void __launch_bounds__(TcConfig::THREADS, 1)
-k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const unsigned long long *mxA,
-        const unsigned long long *mxB, void *C) {
+k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const int *eA, const int *eB,
+        int Mp, int Np, void *C) {
     extern __shared__ __align__(128) char smem[];
     using Cfg = TcConfig;
     float acc[Cfg::MT][Cfg::NT][4];
     int b = blockIdx.z, m0 = blockIdx.y * Cfg::BM, n0 = blockIdx.x * Cfg::BN;
     tc_mainloop<T>(acc, smem, op, b, m0, n0, 0, op.npairs * op.kbpp);   // v14: all pairs
-    int unscale = -(scale_exp(mxA) + scale_exp(mxB));     // undo the pack scaling exactly
+    // v15: undo the per-row / per-column pack scaling: value * 2^-(sA_i + sB_j)
 
     if (d.typeC == PP_FP64) {            // v11 epilogue, unchanged
 #pragma unroll
@@ -329,15 +336,17 @@ k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const unsigned lo
                     int gi = m0 + tc_acc_row(i, r), gj = n0 + tc_acc_col(j, r);
                     if (gi >= d.M || gj >= d.N) continue;
                     int64_t c_idx = (int64_t)b * d.strideC + (int64_t)gi * d.ldc + gj;
+                    int unscale = -(row_shift(eA, (int64_t)b * Mp + gi) + row_shift(eB, (int64_t)b * Np + gj));
                     double v = d.alpha * ldexp((double)acc[i][j][r], unscale);
                     if (d.beta != 0.0) v += d.beta * load_as_double(C, d.typeC, c_idx);
                     store_from_double(C, d.typeC, c_idx, v);
                 }
         return;
     }
-    // v12: float epilogue. alpha * 2^unscale is one float factor (2^unscale is exact).
-    const float a = (float)d.alpha * pow2f_exact(unscale);
+    // v12: float epilogue; v15: per-element exact power-of-two unscaling with ldexpf
+    const float a = (float)d.alpha;
     const float bt = (float)d.beta;
+    const bool scaled = eA != nullptr;
     const bool vec2 = d.typeC == PP_FP32 && d.beta == 0.0 && (d.ldc % 2 == 0) &&
                       (d.strideC % 2 == 0) && (((uintptr_t)C & 7) == 0);
 #pragma unroll
@@ -349,7 +358,13 @@ k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const unsigned lo
                 int gi = m0 + tc_acc_row(i, 2 * h), gj = n0 + tc_acc_col(j, 2 * h);   // gj is even
                 if (gi >= d.M) continue;
                 int64_t c_idx = (int64_t)b * d.strideC + (int64_t)gi * d.ldc + gj;
-                float v0 = a * acc[i][j][2 * h], v1 = a * acc[i][j][2 * h + 1];
+                float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+                if (scaled) {
+                    int sa = row_shift(eA, (int64_t)b * Mp + gi);
+                    v0 = ldexpf(v0, -(sa + row_shift(eB, (int64_t)b * Np + gj)));
+                    v1 = ldexpf(v1, -(sa + row_shift(eB, (int64_t)b * Np + gj + 1)));
+                }
+                v0 *= a; v1 *= a;
                 if (vec2 && gj + 1 < d.N) {          // both columns in range: one 8-byte store
                     *reinterpret_cast<float2 *>((float *)C + c_idx) = make_float2(v0, v1);
                     continue;
@@ -677,21 +692,25 @@ template <class TI>
 static bool run_tc2(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
     const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
     const int64_t slA = (int64_t)d.batch * Mp * Kp, slB = (int64_t)d.batch * Np * Kp;   // elements per slice
-    char *ws = ws_reserve((size_t)2 * (slA + slB) * sizeof(__half));
+    size_t oE = (size_t)2 * (slA + slB) * sizeof(__half);
+    oE = (oE + 255) / 256 * 256;
+    char *ws = ws_reserve(oE + (size_t)d.batch * (Mp + Np) * sizeof(int));
     if (!ws) return false;
     __half *Ap = (__half *)ws, *Bp = Ap + 2 * slA;
-    unsigned long long *mxA = g_range + 2, *mxB = g_range + 3;
-    cudaMemsetAsync(g_range + 2, 0, 2 * sizeof(unsigned long long), st);
-    int ra = d.opA == PP_OP_N ? d.M : d.K, ca = d.opA == PP_OP_N ? d.K : d.M;
-    int rb = d.opB == PP_OP_N ? d.K : d.N, cb = d.opB == PP_OP_N ? d.N : d.K;
-    k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)A, ra, ca, d.lda, d.strideA, d.batch, mxA);
-    k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)B, rb, cb, d.ldb, d.strideB, d.batch, mxB);
+    int *eA = (int *)(ws + oE), *eB = eA + (size_t)d.batch * Mp;
     int64_t asr = d.opA == PP_OP_N ? d.lda : 1, ask = d.opA == PP_OP_N ? 1 : d.lda;
     int64_t bsr = d.opB == PP_OP_N ? 1 : d.ldb, bsk = d.opB == PP_OP_N ? d.ldb : 1;
+    // v15: per-row exponents of op(A) and per-column exponents of op(B)
+    cudaMemsetAsync(eA, 0x80, (size_t)d.batch * (Mp + Np) * sizeof(int), st);
+    const int kchunk = 4096;
+    k_oz_rowexp<TI><<<dim3((d.M + 31) / 32, (d.K + kchunk - 1) / kchunk, d.batch), 256, 0, st>>>(
+        (const TI *)A, d.M, d.K, asr, ask, d.strideA, eA, Mp, kchunk);
+    k_oz_rowexp<TI><<<dim3((d.N + 31) / 32, (d.K + kchunk - 1) / kchunk, d.batch), 256, 0, st>>>(
+        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Np, kchunk);
     k_pack2<TI><<<dim3(Kp / 32, Mp / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TI *)A, d.M, d.K, asr, ask, d.strideA, mxA, Ap, Mp, Kp, slA);
+        (const TI *)A, d.M, d.K, asr, ask, d.strideA, eA, Ap, Mp, Kp, slA);
     k_pack2<TI><<<dim3(Kp / 32, Np / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, mxB, Bp, Np, Kp, slB);
+        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Bp, Np, Kp, slB);
 
     TcOperands op = {};
     op.A = (const char *)Ap; op.B = (const char *)Bp;
@@ -704,7 +723,7 @@ static bool run_tc2(const pp_gemm_desc &d, const void *A, const void *B, void *C
     op.pa[1] = 0; op.pb[1] = 1;                             // Ahi * Blo
     op.pa[2] = 0; op.pb[2] = 0;                             // Ahi * Bhi
     k_v6_tc<__half><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(
-        op, d, mxA, mxB, C);
+        op, d, eA, eB, Mp, Np, C);
     return true;
 }
 
@@ -712,25 +731,28 @@ template <class TI, class TO>
 static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
     const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
     const int64_t bA = (int64_t)Mp * Kp, bB = (int64_t)Np * Kp;      // elements per batch
-    char *ws = ws_reserve((size_t)d.batch * (bA + bB) * sizeof(TO));
+    const bool scaled = !(std::is_same<TI, TO>::value);              // FP32/FP64 -> FP16
+    size_t oE = (size_t)d.batch * (bA + bB) * sizeof(TO);
+    oE = (oE + 255) / 256 * 256;
+    char *ws = ws_reserve(oE + (scaled ? (size_t)d.batch * (Mp + Np) * sizeof(int) : 0));
     if (!ws) return false;
     TO *Ap = (TO *)ws, *Bp = Ap + (size_t)d.batch * bA;
-    const bool scaled = !(std::is_same<TI, TO>::value);              // FP32/FP64 -> FP16
-    unsigned long long *mxA = scaled ? g_range + 2 : nullptr, *mxB = scaled ? g_range + 3 : nullptr;
-    if (scaled) {
-        cudaMemsetAsync(g_range + 2, 0, 2 * sizeof(unsigned long long), st);
-        int ra = d.opA == PP_OP_N ? d.M : d.K, ca = d.opA == PP_OP_N ? d.K : d.M;
-        int rb = d.opB == PP_OP_N ? d.K : d.N, cb = d.opB == PP_OP_N ? d.N : d.K;
-        k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)A, ra, ca, d.lda, d.strideA, d.batch, mxA);
-        k_absmax<TI><<<1024, 256, 0, st>>>((const TI *)B, rb, cb, d.ldb, d.strideB, d.batch, mxB);
-    }
-    // logical views: op(A)(i,k) and op(B)^T(j,k)
     int64_t asr = d.opA == PP_OP_N ? d.lda : 1, ask = d.opA == PP_OP_N ? 1 : d.lda;
     int64_t bsr = d.opB == PP_OP_N ? 1 : d.ldb, bsk = d.opB == PP_OP_N ? d.ldb : 1;
+    int *eA = nullptr, *eB = nullptr;
+    if (scaled) {                                                    // v15: per-row exponents
+        eA = (int *)(ws + oE); eB = eA + (size_t)d.batch * Mp;
+        cudaMemsetAsync(eA, 0x80, (size_t)d.batch * (Mp + Np) * sizeof(int), st);
+        const int kchunk = 4096;
+        k_oz_rowexp<TI><<<dim3((d.M + 31) / 32, (d.K + kchunk - 1) / kchunk, d.batch), 256, 0, st>>>(
+            (const TI *)A, d.M, d.K, asr, ask, d.strideA, eA, Mp, kchunk);
+        k_oz_rowexp<TI><<<dim3((d.N + 31) / 32, (d.K + kchunk - 1) / kchunk, d.batch), 256, 0, st>>>(
+            (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Np, kchunk);
+    }
     k_pack<TI, TO><<<dim3(Kp / 32, Mp / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TI *)A, d.M, d.K, asr, ask, d.strideA, mxA, Ap, Mp, Kp);
+        (const TI *)A, d.M, d.K, asr, ask, d.strideA, eA, Ap, Mp, Kp);
     k_pack<TI, TO><<<dim3(Kp / 32, Np / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, mxB, Bp, Np, Kp);
+        (const TI *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Bp, Np, Kp);
 
     TcOperands op = {};
     op.A = (const char *)Ap; op.B = (const char *)Bp;
@@ -739,7 +761,7 @@ static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C,
     op.kbpp = (int)(op.pitchA / TcConfig::BKB);
     op.npairs = 1;
     k_v6_tc<TO><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(
-        op, d, mxA, mxB, C);
+        op, d, eA, eB, Mp, Np, C);
     return true;
 }
 
