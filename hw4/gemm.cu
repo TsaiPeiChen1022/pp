@@ -1,27 +1,20 @@
-// gemm.cu -- STEP v9: v8 + error model recalibrated with the public cases
+// gemm.cu -- STEP v10: v9 + automatic split-K when there are too few output tiles
 //
-// Everything is identical to v8 except two constants of the error model.
-//  1. TC_C = 0.1: FP16-rounding term of the Tensor Core path for FP32/FP64 inputs
-//        v8: est_tc = 2 * 2^-11 + acc_err
-//        v9: est_tc = TC_C * 2 * 2^-11 + acc_err
-//     measured err / (2 * 2^-11):  a05 0.019, a06 0.017, a07 0.024, a10 (forced TC) 0.013
-//     TC_C = 0.1 keeps ~4x margin above the largest ratio.
-//     Effect: a08 (FP32, tol 1e-3) moves from FP32 SIMT to the Tensor Core path.
-//     A3 (tol 1e-5) still rejects it: est 1e-4 > 5e-6 (a10 forced onto TC really failed).
-//  2. Ozaki model without the sqrt(K) factor, OZ_C = 1.0:
-//        v8: est = 5e-3 * sqrt(K) * (S+1) * 2^(3-7S)
-//        v9: est = OZ_C * (S+1) * 2^(3-7S)
-//     err / ((S+1) * 2^(3-7S)) measured on 8 Ozaki cases (S = 6 and 7):
-//        a13 0.008  a20 0.013  a18 0.049  a14 0.095-0.098  a19 0.10  a17 0.11
-//        a16 0.18   a27 0.23  (largest: K = 777, normal data)
-//     With sqrt(K) in the model the same ratios spread over 1.2e-4 .. 8.4e-3 (70x) and
-//     grow as K gets SMALLER, i.e. sqrt(K) was the wrong shape: small-K cases (a27, a16)
-//     were the least protected. Without it the spread is 30x and depends on the data
-//     distribution (normal > uniform). OZ_C = 1.0 keeps ~4x margin above 0.23.
-//     Public cases: tol 1e-12 and 1e-11 both get S = 7 (a15, a19 go from 6 back to 7).
+// Everything is identical to v9 except the scheduling of the SIMT kernel
+// (paths fp32-simt and fp64-simt).
+// Problem: one block computes one output tile. If C has fewer tiles than the GPU
+// has SMs (170), most SMs idle. a24 (M = N = 128, K = 1048576) has ONE 128x128 tile.
+// v10: if tiles * batch < 2 * #SM, K is split into `splits` ranges (multiples of BK);
+//   grid.z = batch * splits; every block computes a partial C over its K range and
+//   writes it (as double) to a workspace; k_splitk_reduce sums the partials in FP64
+//   and applies alpha / beta.
+//   splits = min(ceil(2 * #SM / tiles), K / 256)   (at least 256 k-steps per split)
+// Shorter FP32 accumulation chains also make the result more accurate.
+// Cases with enough tiles are unchanged (splits = 1, same code path as v9).
+// PP_GEMM_DEBUG=1 also prints the split-K decision.
 //
-// From v8: Tensor Core (FP16/BF16) -> FP32 SIMT -> Ozaki (INT8) -> FP64 SIMT.
-// PP_GEMM_DEBUG=1 prints the choice; PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides it.
+// From v9: Tensor Core (FP16/BF16) -> FP32 SIMT -> Ozaki (INT8) -> FP64 SIMT.
+// PP_GEMM_FORCE=tc|fp32|fp64|ozakiN overrides the path.
 #include "gemm_device.cuh"
 #include <cmath>
 #include <cstdio>
@@ -51,12 +44,16 @@ constexpr int BK = 16;                               // k-steps per tile, same a
 constexpr int PAD = 4;                               // smem row padding, same as v4
 
 template <class T, class CT, int TM, int TN>
-__global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, const T *B, void *C) {
+__global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, const T *B, void *C,
+                                               int splits, int kper, double *P) {
     constexpr int BM = BDY * TM, BN = BDX * TN;
     constexpr int LA = BM * BK / NT, LB = BN * BK / NT;
     __shared__ CT As[BK][BM + PAD];
     __shared__ CT Bs[BK][BN + PAD];
-    int tx = threadIdx.x, ty = threadIdx.y, tid = ty * BDX + tx, b = blockIdx.z;
+    // split-K (v10): blockIdx.z = batch * splits + split; this block covers k in [kbeg, kend)
+    int b = blockIdx.z / splits, sp = blockIdx.z - b * splits;
+    int kbeg = sp * kper, kend = min(d.K, kbeg + kper);
+    int tx = threadIdx.x, ty = threadIdx.y, tid = ty * BDX + tx;
     int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     const T *Ab = A + (int64_t)b * d.strideA;
     const T *Bb = B + (int64_t)b * d.strideB;
@@ -79,13 +76,13 @@ __global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, cons
 #pragma unroll
         for (int t = 0; t < LA; ++t) {
             int gi = m0 + ai[t], gk = k0 + ak[t];
-            ra[t] = (gi < d.M && gk < d.K)
+            ra[t] = (gi < d.M && gk < kend)
                         ? (d.opA == PP_OP_N ? Ab[(int64_t)gi * d.lda + gk] : Ab[(int64_t)gk * d.lda + gi]) : zero;
         }
 #pragma unroll
         for (int t = 0; t < LB; ++t) {
             int gj = n0 + bj[t], gk = k0 + bk[t];
-            rb[t] = (gj < d.N && gk < d.K)
+            rb[t] = (gj < d.N && gk < kend)
                         ? (d.opB == PP_OP_N ? Bb[(int64_t)gk * d.ldb + gj] : Bb[(int64_t)gj * d.ldb + gk]) : zero;
         }
     };
@@ -102,11 +99,11 @@ __global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, cons
 #pragma unroll
         for (int q = 0; q < TN; ++q) acc[p][q] = 0;
 
-    load_regs(0);
+    load_regs(kbeg);
     store_smem();
     __syncthreads();
-    for (int k0 = 0; k0 < d.K; k0 += BK) {
-        bool more = k0 + BK < d.K;
+    for (int k0 = kbeg; k0 < kend; k0 += BK) {
+        bool more = k0 + BK < kend;
         if (more) load_regs(k0 + BK);
 #pragma unroll
         for (int k = 0; k < BK; ++k) {
@@ -133,11 +130,34 @@ __global__ void __launch_bounds__(NT) k_v5_gemm(pp_gemm_desc d, const T *A, cons
         for (int q = 0; q < TN; ++q) {
             int i = m0 + ty + BDY * p, j = n0 + tx + BDX * q;
             if (i >= d.M || j >= d.N) continue;
+            if (splits > 1) {                          // partial result, reduced by k_splitk_reduce
+                P[(((int64_t)b * splits + sp) * d.M + i) * d.N + j] = (double)acc[p][q];
+                continue;
+            }
             int64_t c_idx = (int64_t)b * d.strideC + (int64_t)i * d.ldc + j;
             double r = d.alpha * (double)acc[p][q];
             if (d.beta != 0.0) r += d.beta * load_as_double(C, d.typeC, c_idx);
             store_from_double(C, d.typeC, c_idx, r);
         }
+}
+
+// ---------------------------------------------------------------- split-K reduction (v10)
+// C = alpha * sum_s P[b][s][i][j] + beta * C, summed in FP64
+__global__ void k_splitk_reduce(const double *P, int splits, pp_gemm_desc d, void *C) {
+    int64_t total = (int64_t)d.batch * d.M * d.N;
+    for (int64_t t = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; t < total; t += (int64_t)gridDim.x * blockDim.x) {
+        int64_t mn = (int64_t)d.M * d.N;
+        int b = (int)(t / mn);
+        int64_t r = t - (int64_t)b * mn;
+        int i = (int)(r / d.N), j = (int)(r - (int64_t)i * d.N);
+        double v = 0;
+        const double *pb = P + (int64_t)b * splits * mn + r;
+        for (int s = 0; s < splits; ++s) v += pb[(int64_t)s * mn];
+        int64_t c_idx = (int64_t)b * d.strideC + (int64_t)i * d.ldc + j;
+        v *= d.alpha;
+        if (d.beta != 0.0) v += d.beta * load_as_double(C, d.typeC, c_idx);
+        store_from_double(C, d.typeC, c_idx, v);
+    }
 }
 
 // ---------------------------------------------------------------- range check (FP64 inputs only)
@@ -515,8 +535,29 @@ template <class T, class CT, int TM, int TN>
 static void launch_simt(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
     constexpr int BM = BDY * TM, BN = BDX * TN;
     dim3 block(BDX, BDY);
-    dim3 grid((d.N + BN - 1) / BN, (d.M + BM - 1) / BM, d.batch);
-    k_v5_gemm<T, CT, TM, TN><<<grid, block, 0, st>>>(d, (const T *)A, (const T *)B, C);
+    const int64_t tiles = (int64_t)((d.N + BN - 1) / BN) * ((d.M + BM - 1) / BM) * d.batch;
+    // split-K (v10): too few tiles to fill the GPU -> split K
+    int splits = 1;
+    const int64_t target = 2LL * g_num_sms;
+    if (tiles < target) splits = (int)std::min<int64_t>((target + tiles - 1) / tiles, std::max(1, d.K / 256));
+    while (splits > 1 && (int64_t)d.batch * splits > 65535) --splits;
+    int kper = d.K;
+    double *P = nullptr;
+    if (splits > 1) {
+        kper = (int)(((d.K + splits - 1) / splits + BK - 1) / BK * BK);   // multiple of BK
+        splits = (d.K + kper - 1) / kper;                                   // no empty split
+        P = (double *)ws_reserve((size_t)d.batch * splits * d.M * d.N * sizeof(double));
+        if (!P) { splits = 1; kper = d.K; }
+    }
+    if (g_debug && splits > 1)
+        fprintf(stderr, "[pp_gemm]   split-K: %d splits of %d k-steps (tiles=%lld)\n", splits, kper, (long long)tiles);
+    dim3 grid((d.N + BN - 1) / BN, (d.M + BM - 1) / BM, d.batch * splits);
+    k_v5_gemm<T, CT, TM, TN><<<grid, block, 0, st>>>(d, (const T *)A, (const T *)B, C, splits, kper, P);
+    if (splits > 1) {
+        int64_t total = (int64_t)d.batch * d.M * d.N;
+        int blocks = (int)std::min<int64_t>((total + 255) / 256, 32LL * g_num_sms);
+        k_splitk_reduce<<<blocks, 256, 0, st>>>(P, splits, d, C);
+    }
 }
 
 // Returns false if the workspace is not available (caller falls back to SIMT).
