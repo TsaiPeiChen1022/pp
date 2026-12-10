@@ -1,3 +1,9 @@
+// gemm.cu -- STEP v17: v16 + block swizzle (grouped raster) for L2 reuse on the Tensor Core kernels
+// v17 change (only this): k_v6_tc and k_oz_gemm remap (blockIdx.x, blockIdx.y) so that
+//   PP_SWZ consecutive block-rows walk the columns together. The ~170 resident blocks then
+//   cover a ~16 x 11 patch of C instead of ~3 x 64, so A/B tiles are re-used from L2
+//   instead of being re-read from DRAM. Compile with -DPP_SWZ=1 to get v16 order back.
+// ---- v16 notes ----
 // gemm.cu -- STEP v16: v15 + less memory traffic around the Tensor Core paths
 //
 // Everything is identical to v15 except how the operands are prepared for tc_mainloop.
@@ -322,6 +328,23 @@ __device__ __forceinline__ void store_from_float(void *p, pp_dtype_t t, int64_t 
     }
 }
 
+// v17: grouped raster. Linear launch order (x fastest) -> groups of PP_SWZ block-rows;
+// inside a group, go down the rows first, then to the next column.
+#ifndef PP_SWZ
+#define PP_SWZ 16
+#endif
+__device__ __forceinline__ void tile_swizzle(int &bm, int &bn) {
+    const int gx = gridDim.x, gy = gridDim.y;
+    if (PP_SWZ <= 1 || gy <= 1) { bm = blockIdx.y; bn = blockIdx.x; return; }
+    const int lin = blockIdx.y * gx + blockIdx.x;
+    const int per = PP_SWZ * gx;                 // blocks per group
+    const int g = lin / per, first = g * PP_SWZ;
+    const int rows = min(gy - first, PP_SWZ);    // last group may be shorter
+    const int in = lin - g * per;
+    bm = first + in % rows;
+    bn = in / rows;
+}
+
 template <class T>
 __global__ void __launch_bounds__(TcConfig::THREADS, 1)
 k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const int *eA, const int *eB,
@@ -329,7 +352,9 @@ k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const int *eA, co
     extern __shared__ __align__(128) char smem[];
     using Cfg = TcConfig;
     float acc[Cfg::MT][Cfg::NT][4];
-    int b = blockIdx.z, m0 = blockIdx.y * Cfg::BM, n0 = blockIdx.x * Cfg::BN;
+    int bm, bn;
+    tile_swizzle(bm, bn);                       // v17
+    int b = blockIdx.z, m0 = bm * Cfg::BM, n0 = bn * Cfg::BN;
     tc_mainloop<T>(acc, smem, op, b, m0, n0, 0, op.npairs * op.kbpp);   // v14: all pairs
     // v15: undo the per-row / per-column pack scaling: value * 2^-(sA_i + sB_j)
 
@@ -475,7 +500,9 @@ k_oz_gemm(const __grid_constant__ TcOperands op, const __grid_constant__ OzEpi e
     extern __shared__ __align__(128) char smem[];
     using Cfg = TcConfig;
     int z = blockIdx.z, b = z / ep.splits, sp = z - b * ep.splits;
-    int m0 = blockIdx.y * Cfg::BM, n0 = blockIdx.x * Cfg::BN;
+    int bm, bn;
+    tile_swizzle(bm, bn);                       // v17
+    int m0 = bm * Cfg::BM, n0 = bn * Cfg::BN;
     int kb0 = (int)((int64_t)kb_total * sp / ep.splits), kb1 = (int)((int64_t)kb_total * (sp + 1) / ep.splits);
     int acc[Cfg::MT][Cfg::NT][4];
     tc_mainloop<int8_t>(acc, smem, op, b, m0, n0, kb0, kb1);
