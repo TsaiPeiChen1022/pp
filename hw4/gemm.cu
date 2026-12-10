@@ -1,4 +1,4 @@
-// gemm.cu -- STEP v18: v17 + bigger INT8 block tile (256x128) for the Ozaki GEMM
+// gemm.cu -- STEP v18: v17 + bigger INT8 block tile (256x128) for the Ozaki GEMM.
 // v18 change (only this): k_oz_gemm is templated on the tile config. Big problems use
 //   TcConfigBig (256x128 block, 16 warps of 64x32, 3 stages, 90 KiB smem): each byte loaded
 //   from L2 feeds 85 instead of 64 MACs per row -> ~25% less L2->SM traffic.
