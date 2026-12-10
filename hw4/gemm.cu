@@ -1,4 +1,13 @@
-// gemm.cu -- STEP v18: v17 + bigger INT8 block tile (256x128) for the Ozaki GEMM.
+// gemm.cu -- STEP v19: v18 + faster Ozaki digit split (k_oz_pack)
+// v19 change (only this): k_oz_pack used 3*S FP64 ops per element (x*=128, trunc, x-=dg) and
+//   1-byte stores. FP64 runs at 1/64 rate on RTX 5090, so for S=7 the pack was FP64-bound
+//   (4.6 ms per call on a14, ~4x its memory time). Now: one exact scaling
+//   q = trunc(x * 2^(7S-e)) into an int64, then the S base-128 digits come from integer
+//   % 128 and / 128 (same digits as before: truncation toward zero keeps every digit's
+//   sign equal to x's). Each thread writes 4 consecutive k as one 32-bit store per slice.
+//   S > 8 (7S > 56 bits) keeps the old FP64 loop.
+// ---- v18 notes ----
+// gemm.cu -- STEP v18: v17 + bigger INT8 block tile (256x128) for the Ozaki GEMM
 // v18 change (only this): k_oz_gemm is templated on the tile config. Big problems use
 //   TcConfigBig (256x128 block, 16 warps of 64x32, 3 stages, 90 KiB smem): each byte loaded
 //   from L2 feeds 85 instead of 64 MACs per row -> ~25% less L2->SM traffic.
@@ -482,18 +491,39 @@ __global__ void k_oz_pack(const TIN *X, int R, int K, int64_t sr, int64_t sk, in
         }
     }
     __syncthreads();
+    if (S > 8) {                                         // old path (7S bits do not fit in int64)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int rr = ty + 8 * i, r = r0 + rr, k = k0 + tx;
-        int e = fix_e(exps[(int64_t)b * Rp + r]);
-        double x = ldexp(t[rr][tx], -e);                 // |x| < 1
-        int64_t idx = (int64_t)b * Rp * Kp + (int64_t)r * Kp + k;
-        for (int sl = 0; sl < S; ++sl) {
-            x *= 128.0;                                  // exact
-            double dg = trunc(x);                        // |dg| <= 127
-            x -= dg;                                     // exact
-            out[idx + sl * slice_elems] = (int8_t)dg;
+        for (int i = 0; i < 4; ++i) {
+            int rr = ty + 8 * i, r = r0 + rr, k = k0 + tx;
+            int e = fix_e(exps[(int64_t)b * Rp + r]);
+            double x = ldexp(t[rr][tx], -e);             // |x| < 1
+            int64_t idx = (int64_t)b * Rp * Kp + (int64_t)r * Kp + k;
+            for (int sl = 0; sl < S; ++sl) {
+                x *= 128.0;                              // exact
+                double dg = trunc(x);                    // |dg| <= 127
+                x -= dg;                                 // exact
+                out[idx + sl * slice_elems] = (int8_t)dg;
+            }
         }
+        return;
+    }
+    // v19: thread -> (row rr, 4 consecutive k); 256 threads = 32 rows x 8 groups of 4
+    const int tid = ty * 32 + tx, rr = tid >> 3, kq = (tid & 7) * 4, r = r0 + rr;
+    const int e = fix_e(exps[(int64_t)b * Rp + r]);
+    long long q[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u)                          // |q| < 2^(7S) <= 2^56, exact
+        q[u] = __double2ll_rz(ldexp(t[rr][kq + u], 7 * S - e));
+    int8_t *o = out + (int64_t)b * Rp * Kp + (int64_t)r * Kp + k0 + kq;   // 4-byte aligned (Kp % 64 == 0)
+    for (int sl = S - 1; sl >= 0; --sl) {                // least significant digit first
+        uint32_t w = 0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            long long d = q[u] % 128;                    // sign of q, |d| <= 127
+            q[u] /= 128;                                 // exact (q - d is a multiple of 128)
+            w |= (uint32_t)(uint8_t)(int8_t)d << (8 * u);
+        }
+        *reinterpret_cast<uint32_t *>(o + sl * slice_elems) = w;
     }
 }
 
