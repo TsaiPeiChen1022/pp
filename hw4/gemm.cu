@@ -1,16 +1,16 @@
-// gemm.cu -- STEP v3: v2 + shared memory (block-cooperative tile loads)
+// gemm.cu -- STEP v4: v3 + prefetching the next tile into registers
 //
-// Based on v2: each thread still computes an 8x8 block of C (thread (tx, ty)
-// owns rows ty + 16*p and columns tx + 16*q of the block's 128x128 tile), FP32
-// FMA, no packing, operands read in their original layout.
-// The ONLY change from v2: instead of every thread loading its own 8 + 8 values
-// from global memory at every k, the 256 threads of a block first copy a
-// 128 x BK tile of op(A) and a BK x 128 tile of op(B) into shared memory
-// together (each thread issues 2*BK*128/256 = 16 independent loads in a row),
-// then compute BK steps of k from shared memory.
-//   v2: per k, wait for global loads (latency) before every 64 FMAs
-//   v3: per BK = 16 k-steps, one batch of loads + __syncthreads, then 16*64 FMAs
-// The tile loader picks the coalesced direction for each operand layout (N / T).
+// Based on v3: 128x128 block tile, 8x8 outputs per thread, BK = 16 shared-memory
+// tiles, FP32 FMA, no packing, operands read in their original layout.
+// The ONLY change from v3: the global loads of tile t+1 are issued BEFORE the
+// FMAs of tile t, into registers (raw FP16/BF16 values, not yet converted), so
+// they travel while the block computes. After the compute + __syncthreads, the
+// registers are converted and written to shared memory.
+//   v3: load tile t -> wait -> store smem -> sync -> compute t -> sync
+//   v4: [loads of t+1 in flight] compute t -> sync -> store t+1 to smem -> sync
+// The values are kept in their original 16-bit type until they are stored:
+// converting them right after the load would make the thread wait for the data
+// immediately and destroy the overlap.
 // Every other input type falls back to the provided naive FP64 kernel.
 #include "gemm_device.cuh"
 
@@ -33,16 +33,18 @@ __global__ void naive_gemm_kernel(pp_gemm_desc d, const void *A, const void *B, 
     ppg::store_from_double(C, d.typeC, c_idx, r);
 }
 
-// ---------------------------------------------------------------- STEP v3 kernel
-constexpr int TM = 8, TN = 8;            // outputs per thread (rows x cols), same as v2
-constexpr int BDX = 16, BDY = 16;        // threads per block, same as v2
-constexpr int BM = BDY * TM, BN = BDX * TN;   // 128 x 128 block tile, same as v2
-constexpr int BK = 16;                   // k-steps per shared-memory tile
-constexpr int PAD = 4;                   // smem row padding (floats): fewer bank conflicts on transposed stores
+// ---------------------------------------------------------------- STEP v4 kernel
+constexpr int TM = 8, TN = 8;            // outputs per thread (rows x cols), same as v3
+constexpr int BDX = 16, BDY = 16;        // threads per block, same as v3
+constexpr int BM = BDY * TM, BN = BDX * TN;   // 128 x 128 block tile, same as v3
+constexpr int BK = 16;                   // k-steps per shared-memory tile, same as v3
+constexpr int PAD = 4;                   // smem row padding (floats), same as v3
 constexpr int NT = BDX * BDY;
+constexpr int LA = BM * BK / NT;         // elements of A each thread loads per tile (8)
+constexpr int LB = BN * BK / NT;         // elements of B each thread loads per tile (8)
 
 template <class T>
-__global__ void __launch_bounds__(NT) k_v3_smem_regblock(pp_gemm_desc d, const T *A, const T *B, void *C) {
+__global__ void __launch_bounds__(NT) k_v4_prefetch(pp_gemm_desc d, const T *A, const T *B, void *C) {
     __shared__ float As[BK][BM + PAD];   // As[k][i] = op(A)(m0 + i, k0 + k)
     __shared__ float Bs[BK][BN + PAD];   // Bs[k][j] = op(B)(k0 + k, n0 + j)
     int tx = threadIdx.x, ty = threadIdx.y, tid = ty * BDX + tx, b = blockIdx.z;
@@ -50,50 +52,75 @@ __global__ void __launch_bounds__(NT) k_v3_smem_regblock(pp_gemm_desc d, const T
     const T *Ab = A + (int64_t)b * d.strideA;
     const T *Bb = B + (int64_t)b * d.strideB;
 
-    float acc[TM][TN] = {};
-    for (int k0 = 0; k0 < d.K; k0 += BK) {
-        // ---- cooperative tile load: global -> shared (converted to float, zero outside the matrix)
+    // tile coordinates this thread is responsible for (same mapping as v3)
+    int ai[LA], ak[LA], bj[LB], bk[LB];
 #pragma unroll
-        for (int t = 0; t < BM * BK / NT; ++t) {
-            int e = tid + t * NT, i, k;
-            if (d.opA == PP_OP_N) { i = e / BK; k = e % BK; }   // A[i][k]: consecutive threads -> consecutive k
-            else                  { k = e / BM; i = e % BM; }   // A[k][i]: consecutive threads -> consecutive i
-            int gi = m0 + i, gk = k0 + k;
-            float v = 0.f;
-            if (gi < d.M && gk < d.K)
-                v = to_float(d.opA == PP_OP_N ? Ab[(int64_t)gi * d.lda + gk] : Ab[(int64_t)gk * d.lda + gi]);
-            As[k][i] = v;
-        }
+    for (int t = 0; t < LA; ++t) {
+        int e = tid + t * NT;
+        if (d.opA == PP_OP_N) { ai[t] = e / BK; ak[t] = e % BK; } else { ak[t] = e / BM; ai[t] = e % BM; }
+    }
 #pragma unroll
-        for (int t = 0; t < BN * BK / NT; ++t) {
-            int e = tid + t * NT, j, k;
-            if (d.opB == PP_OP_N) { k = e / BN; j = e % BN; }   // B[k][j]: consecutive threads -> consecutive j
-            else                  { j = e / BK; k = e % BK; }   // B[j][k]: consecutive threads -> consecutive k
-            int gj = n0 + j, gk = k0 + k;
-            float v = 0.f;
-            if (gj < d.N && gk < d.K)
-                v = to_float(d.opB == PP_OP_N ? Bb[(int64_t)gk * d.ldb + gj] : Bb[(int64_t)gj * d.ldb + gk]);
-            Bs[k][j] = v;
-        }
-        __syncthreads();
+    for (int t = 0; t < LB; ++t) {
+        int e = tid + t * NT;
+        if (d.opB == PP_OP_N) { bk[t] = e / BN; bj[t] = e % BN; } else { bj[t] = e / BK; bk[t] = e % BK; }
+    }
 
-        // ---- compute BK k-steps from shared memory (same register blocking as v2)
+    T ra[LA], rb[LB];                    // prefetch registers (raw 16-bit values)
+    T zero;
+    *reinterpret_cast<unsigned short *>(&zero) = 0;
+
+    // issue the global loads of the tile starting at k0 (no conversion here)
+    auto load_regs = [&](int k0) {
+#pragma unroll
+        for (int t = 0; t < LA; ++t) {
+            int gi = m0 + ai[t], gk = k0 + ak[t];
+            ra[t] = (gi < d.M && gk < d.K)
+                        ? (d.opA == PP_OP_N ? Ab[(int64_t)gi * d.lda + gk] : Ab[(int64_t)gk * d.lda + gi]) : zero;
+        }
+#pragma unroll
+        for (int t = 0; t < LB; ++t) {
+            int gj = n0 + bj[t], gk = k0 + bk[t];
+            rb[t] = (gj < d.N && gk < d.K)
+                        ? (d.opB == PP_OP_N ? Bb[(int64_t)gk * d.ldb + gj] : Bb[(int64_t)gj * d.ldb + gk]) : zero;
+        }
+    };
+    // convert and write the prefetched values to shared memory
+    auto store_smem = [&]() {
+#pragma unroll
+        for (int t = 0; t < LA; ++t) As[ak[t]][ai[t]] = to_float(ra[t]);
+#pragma unroll
+        for (int t = 0; t < LB; ++t) Bs[bk[t]][bj[t]] = to_float(rb[t]);
+    };
+
+    float acc[TM][TN] = {};
+    load_regs(0);
+    store_smem();
+    __syncthreads();
+    for (int k0 = 0; k0 < d.K; k0 += BK) {
+        bool more = k0 + BK < d.K;
+        if (more) load_regs(k0 + BK);    // in flight during the FMAs below
+
+        // ---- compute BK k-steps from shared memory (same as v3)
 #pragma unroll
         for (int k = 0; k < BK; ++k) {
             float a[TM], bb[TN];
 #pragma unroll
-            for (int p = 0; p < TM; ++p) a[p] = As[k][ty + BDY * p];    // 2 distinct addresses per warp: broadcast
+            for (int p = 0; p < TM; ++p) a[p] = As[k][ty + BDY * p];
 #pragma unroll
-            for (int q = 0; q < TN; ++q) bb[q] = Bs[k][tx + BDX * q];   // consecutive addresses: conflict-free
+            for (int q = 0; q < TN; ++q) bb[q] = Bs[k][tx + BDX * q];
 #pragma unroll
             for (int p = 0; p < TM; ++p)
 #pragma unroll
                 for (int q = 0; q < TN; ++q) acc[p][q] = fmaf(a[p], bb[q], acc[p][q]);
         }
-        __syncthreads();
+        __syncthreads();                 // everyone is done reading this tile
+        if (more) {
+            store_smem();                // the loads have (mostly) arrived by now
+            __syncthreads();
+        }
     }
 
-    // epilogue (same as v2): C = alpha * acc + beta * C
+    // epilogue (same as v3): C = alpha * acc + beta * C
 #pragma unroll
     for (int p = 0; p < TM; ++p)
 #pragma unroll
@@ -117,9 +144,9 @@ extern "C" int pp_gemm(const pp_gemm_desc *desc, const void *A, const void *B, v
         dim3 block(BDX, BDY);
         dim3 grid((d.N + BN - 1) / BN, (d.M + BM - 1) / BM, d.batch);
         if (d.typeAB == PP_FP16)
-            k_v3_smem_regblock<__half><<<grid, block, 0, stream>>>(d, (const __half *)A, (const __half *)B, C);
+            k_v4_prefetch<__half><<<grid, block, 0, stream>>>(d, (const __half *)A, (const __half *)B, C);
         else
-            k_v3_smem_regblock<__nv_bfloat16><<<grid, block, 0, stream>>>(d, (const __nv_bfloat16 *)A, (const __nv_bfloat16 *)B, C);
+            k_v4_prefetch<__nv_bfloat16><<<grid, block, 0, stream>>>(d, (const __nv_bfloat16 *)A, (const __nv_bfloat16 *)B, C);
     } else {
         dim3 block(16, 16);
         dim3 grid((d.N + 15) / 16, (d.M + 15) / 16, d.batch);
