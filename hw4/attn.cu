@@ -1,3 +1,10 @@
+// attn.cu -- HW4-b FlashAttention, STEP b-v3
+// b-v3 change (only this): the 16-bit kernel's query-block height is a template parameter
+//   (NW warps x 16 rows). Few queries use small blocks instead of padding to 128 rows:
+//     Nq <= 16 -> 1 warp (16 rows), Nq <= 64 -> 4 warps (64 rows), else 8 warps (128 rows).
+//   Small blocks need less smem, so several fit per SM; plan_splits now aims at ~2x the
+//   number of blocks that are resident at once (occupancy API) instead of 2x the SM count.
+// ---- b-v2 notes ----
 // attn.cu -- HW4-b FlashAttention, STEP b-v2
 // b-v2 change (only this): split-KV. When there are too few (query block, batch) pairs to
 //   fill the GPU (few queries / long keys, small B), the key range of every query block is
@@ -86,20 +93,22 @@ __global__ void k_attn_combine(const float *Opart, const float *ML, int splits, 
 }
 
 // ---------------------------------------------------------------- fused kernel (FP16 / BF16)
-constexpr int FA_BR = 128, FA_BC = 64, FA_WARPS = 8, FA_THREADS = FA_WARPS * 32;
-template <int D> struct FaSmem {
+constexpr int FA_BC = 64;
+template <int D, int NW> struct FaSmem {                     // b-v3: NW warps, 16 query rows each
+    static constexpr int BR = 16 * NW, THREADS = 32 * NW;
     static constexpr int LD = D * 2 + 16;                   // padded row pitch (bytes)
-    static constexpr int BYTES = (FA_BR + 2 * FA_BC) * LD;  // Q + K + V
+    static constexpr int BYTES = (BR + 2 * FA_BC) * LD;     // Q + K + V
 };
 
 __device__ __forceinline__ void store2(__half *p, float x, float y) { *reinterpret_cast<__half2 *>(p) = __floats2half2_rn(x, y); }
 __device__ __forceinline__ void store2(__nv_bfloat16 *p, float x, float y) { *reinterpret_cast<__nv_bfloat162 *>(p) = __floats2bfloat162_rn(x, y); }
 
-template <class T, int D>
-__global__ void __launch_bounds__(FA_THREADS, 1)
+template <class T, int D, int NW>
+__global__ void __launch_bounds__(32 * NW)
 k_flash(const T *__restrict__ Q, const T *__restrict__ K, const T *__restrict__ V, T *__restrict__ O,
         int Nq, int Nkv, int causal, float scale_log2, int splits, float *Opart, float *ML) {
-    constexpr int LD = FaSmem<D>::LD, ROWB = D * 2;
+    constexpr int LD = FaSmem<D, NW>::LD, ROWB = D * 2;
+    constexpr int FA_BR = FaSmem<D, NW>::BR, FA_THREADS = FaSmem<D, NW>::THREADS;
     constexpr int NT_S = FA_BC / 8, NT_O = D / 8, KS_PV = FA_BC / 16;
     extern __shared__ __align__(128) char smem[];
     char *sQ = smem, *sK = sQ + FA_BR * LD, *sV = sK + FA_BC * LD;
@@ -233,11 +242,13 @@ static float *g_part = nullptr;
 static size_t g_part_cap = 0;
 static int g_sms = 170;
 static int g_last_splits = 1;
-static int plan_splits(const pp_attn_desc &d, int nqb, int nkb_full, float **Opart, float **ML) {
+static int plan_splits(const pp_attn_desc &d, int nqb, int nkb_full, float **Opart, float **ML,
+                       int resident = 0) {             // b-v3: blocks resident at once (0 = #SMs)
     const int64_t base = (int64_t)nqb * d.B;
+    if (resident <= 0) resident = g_sms;
     int s = 1;
-    if (base < g_sms) {
-        s = (int)((2LL * g_sms + base - 1) / base);
+    if (base < resident) {
+        s = (int)((2LL * resident + base - 1) / base);
         s = std::min(s, std::max(1, nkb_full / 4));
         s = std::min(s, 256);
     }
@@ -256,22 +267,32 @@ static int plan_splits(const pp_attn_desc &d, int nqb, int nkb_full, float **Opa
     return s;
 }
 
-template <class T, int D>
-static int launch_flash(const pp_attn_desc &d, const void *Q, const void *K, const void *V, void *O, cudaStream_t st) {
-    static bool attr = false;
-    if (!attr) {
-        cudaFuncSetAttribute(k_flash<T, D>, cudaFuncAttributeMaxDynamicSharedMemorySize, FaSmem<D>::BYTES);
-        attr = true;
+template <class T, int D, int NW>
+static int launch_flash_nw(const pp_attn_desc &d, const void *Q, const void *K, const void *V, void *O, cudaStream_t st) {
+    using Cfg = FaSmem<D, NW>;
+    static int per_sm = 0;
+    if (!per_sm) {
+        cudaFuncSetAttribute(k_flash<T, D, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::BYTES);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_flash<T, D, NW>, Cfg::THREADS, Cfg::BYTES);
+        if (per_sm < 1) per_sm = 1;
     }
-    const int nqb = (d.Nq + FA_BR - 1) / FA_BR;
+    const int nqb = (d.Nq + Cfg::BR - 1) / Cfg::BR;
     float *Opart = nullptr, *ML = nullptr;
-    const int splits = plan_splits(d, nqb, (d.Nkv + FA_BC - 1) / FA_BC, &Opart, &ML);   // b-v2
+    const int splits = plan_splits(d, nqb, (d.Nkv + FA_BC - 1) / FA_BC, &Opart, &ML, per_sm * g_sms);   // b-v2/b-v3
+    if (g_adebug) fprintf(stderr, "[pp_attn]   16-bit block = %d rows (%d warps), %d blocks/SM\n", Cfg::BR, NW, per_sm);
     dim3 grid(nqb, d.B, splits);
     float scale_log2 = (float)(d.scale * 1.4426950408889634);   // exp(x) = exp2(x * log2(e))
-    k_flash<T, D><<<grid, FA_THREADS, FaSmem<D>::BYTES, st>>>((const T *)Q, (const T *)K, (const T *)V, (T *)O,
+    k_flash<T, D, NW><<<grid, Cfg::THREADS, Cfg::BYTES, st>>>((const T *)Q, (const T *)K, (const T *)V, (T *)O,
                                                              d.Nq, d.Nkv, d.causal, scale_log2, splits, Opart, ML);
     if (splits > 1) k_attn_combine<T><<<dim3(d.Nq, d.B), D, 0, st>>>(Opart, ML, splits, d.B, d.Nq, D, (T *)O);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+// b-v3: pick the block height from Nq
+template <class T, int D>
+static int launch_flash(const pp_attn_desc &d, const void *Q, const void *K, const void *V, void *O, cudaStream_t st) {
+    if (d.Nq <= 16) return launch_flash_nw<T, D, 1>(d, Q, K, V, O, st);
+    if (d.Nq <= 64) return launch_flash_nw<T, D, 4>(d, Q, K, V, O, st);
+    return launch_flash_nw<T, D, 8>(d, Q, K, V, O, st);
 }
 
 // ---------------------------------------------------------------- fused kernel (FP32 / TF32), b-v1
