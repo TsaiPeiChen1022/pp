@@ -1,3 +1,10 @@
+// gemm.cu -- STEP v21: v20 + big 256x128 block tile for the FP16/BF16 Tensor Core kernel
+// v21 change (only this): k_v6_tc is templated on the tile config like k_oz_gemm (v18).
+//   Big problems (>= 2 waves of 256x128 tiles) use TcConfigBig (16 warps of 64x32,
+//   3 stages): less L2->SM traffic per MMA. Small problems keep TcConfig (128x128).
+//   Used by run_tc (tensor-core path) and run_tc2 (tensor-core-x2 path).
+//   In-place (unpacked) A needs M % 256 == 0 with the big tile. -DPP_TC_BIG=0 disables.
+// ---- v20 notes ----
 // gemm.cu -- STEP v20: v19 + 8-bit balanced Ozaki digits (fewer INT8 products)
 // v20 change (only this): Ozaki digits were 7-bit truncated (|d| <= 127, 7 bits per digit).
 //   Now (for S <= 7) they are base-256 digits rounded to nearest, d in [-128, 127]:
@@ -357,6 +364,9 @@ __device__ __forceinline__ void store_from_float(void *p, pp_dtype_t t, int64_t 
 
 // v17: grouped raster. Linear launch order (x fastest) -> groups of PP_SWZ block-rows;
 // inside a group, go down the rows first, then to the next column.
+#ifndef PP_TC_BIG
+#define PP_TC_BIG 1
+#endif
 #ifndef PP_OZ_BIG
 #define PP_OZ_BIG 1
 #endif
@@ -375,17 +385,16 @@ __device__ __forceinline__ void tile_swizzle(int &bm, int &bn) {
     bn = in / rows;
 }
 
-template <class T>
-__global__ void __launch_bounds__(TcConfig::THREADS, 1)
+template <class T, class Cfg>     // v21: tile config is a template parameter
+__global__ void __launch_bounds__(Cfg::THREADS, 1)
 k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const int *eA, const int *eB,
         int Mp, int Np, void *C) {
     extern __shared__ __align__(128) char smem[];
-    using Cfg = TcConfig;
     float acc[Cfg::MT][Cfg::NT][4];
     int bm, bn;
     tile_swizzle(bm, bn);                       // v17
     int b = blockIdx.z, m0 = bm * Cfg::BM, n0 = bn * Cfg::BN;
-    tc_mainloop<T>(acc, smem, op, b, m0, n0, 0, op.npairs * op.kbpp);   // v14: all pairs
+    tc_mainloop<T, Cfg>(acc, smem, op, b, m0, n0, 0, op.npairs * op.kbpp);   // v14: all pairs
     // v15: undo the per-row / per-column pack scaling: value * 2^-(sA_i + sB_j)
 
     if (d.typeC == PP_FP64) {            // v11 epilogue, unchanged
@@ -395,7 +404,7 @@ k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const int *eA, co
             for (int j = 0; j < Cfg::NT; ++j)
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    int gi = m0 + tc_acc_row(i, r), gj = n0 + tc_acc_col(j, r);
+                    int gi = m0 + tc_acc_row<Cfg>(i, r), gj = n0 + tc_acc_col<Cfg>(j, r);
                     if (gi >= d.M || gj >= d.N) continue;
                     int64_t c_idx = (int64_t)b * d.strideC + (int64_t)gi * d.ldc + gj;
                     int unscale = -(row_shift(eA, (int64_t)b * Mp + gi) + row_shift(eB, (int64_t)b * Np + gj));
@@ -417,7 +426,7 @@ k_v6_tc(const __grid_constant__ TcOperands op, pp_gemm_desc d, const int *eA, co
         for (int j = 0; j < Cfg::NT; ++j)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {           // h: upper / lower 8 rows of the 16x8 fragment
-                int gi = m0 + tc_acc_row(i, 2 * h), gj = n0 + tc_acc_col(j, 2 * h);   // gj is even
+                int gi = m0 + tc_acc_row<Cfg>(i, 2 * h), gj = n0 + tc_acc_col<Cfg>(j, 2 * h);   // gj is even
                 if (gi >= d.M) continue;
                 int64_t c_idx = (int64_t)b * d.strideC + (int64_t)gi * d.ldc + gj;
                 float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
@@ -821,11 +830,28 @@ static void launch_simt(const pp_gemm_desc &d, const void *A, const void *B, voi
     }
 }
 
+// v21: big tile only if there are >= 2 waves of 256x128 tiles
+static bool tc_use_big(const pp_gemm_desc &d) {
+    int64_t t = (int64_t)rup(d.M, TcConfigBig::BM) / TcConfigBig::BM * (rup(d.N, TcConfigBig::BN) / TcConfigBig::BN) * d.batch;
+    return PP_TC_BIG && t >= 2LL * g_num_sms;
+}
+template <class T>
+static void launch_tc(bool big, const TcOperands &op, const pp_gemm_desc &d, const int *eA, const int *eB,
+                      int Mp, int Np, void *C, cudaStream_t st) {
+    if (big)
+        k_v6_tc<T, TcConfigBig><<<dim3(Np / TcConfigBig::BN, Mp / TcConfigBig::BM, d.batch), TcConfigBig::THREADS,
+                                  TcConfigBig::SMEM_BYTES, st>>>(op, d, eA, eB, Mp, Np, C);
+    else
+        k_v6_tc<T, TcConfig><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS,
+                               TcConfig::SMEM_BYTES, st>>>(op, d, eA, eB, Mp, Np, C);
+}
+
 // Returns false if the workspace is not available (caller falls back to SIMT).
 // v14: FP32-level GEMM as 3 FP16 Tensor Core products (Ahi Bhi + Ahi Blo + Alo Bhi).
 template <class TI>
 static bool run_tc2(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
-    const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
+    const bool big = tc_use_big(d);                         // v21
+    const int Mp = (int)rup(d.M, big ? TcConfigBig::BM : 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
     const int64_t slA = (int64_t)d.batch * Mp * Kp, slB = (int64_t)d.batch * Np * Kp;   // elements per slice
     size_t oE = (size_t)2 * (slA + slB) * sizeof(__half);
     oE = (oE + 255) / 256 * 256;
@@ -857,23 +883,25 @@ static bool run_tc2(const pp_gemm_desc &d, const void *A, const void *B, void *C
     op.pa[0] = 1; op.pb[0] = 0;                             // Alo * Bhi
     op.pa[1] = 0; op.pb[1] = 1;                             // Ahi * Blo
     op.pa[2] = 0; op.pb[2] = 0;                             // Ahi * Bhi
-    k_v6_tc<__half><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(
-        op, d, eA, eB, Mp, Np, C);
+    launch_tc<__half>(big, op, d, eA, eB, Mp, Np, C, st);   // v21
     return true;
 }
 
 // v16: can tc_mainloop read this 16-bit operand in place (logical rows R, K contiguous)?
-static bool usable_in_place(const void *p, bool k_contig, int R, int K, int64_t ld, int64_t stride, int batch) {
-    return k_contig && R % 128 == 0 && K % 32 == 0 && ld % 8 == 0 &&
+static bool usable_in_place(const void *p, bool k_contig, int R, int K, int64_t ld, int64_t stride, int batch,
+                            int rmul = 128) {      // v21: rows must be a multiple of the block tile
+    return k_contig && R % rmul == 0 && K % 32 == 0 && ld % 8 == 0 &&
            (batch == 1 || stride % 8 == 0) && ((uintptr_t)p % 16 == 0);
 }
 static int g_last_packed = 0;   // debug: bit 0 = A packed, bit 1 = B packed
 
 template <class TI, class TO>
 static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C, cudaStream_t st) {
-    const int Mp = (int)rup(d.M, 128), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
+    const bool big = tc_use_big(d);                                  // v21
+    const int BMo = big ? TcConfigBig::BM : 128;
+    const int Mp = (int)rup(d.M, BMo), Np = (int)rup(d.N, 128), Kp = (int)rup(d.K, 32);
     const bool scaled = !(std::is_same<TI, TO>::value);              // FP32/FP64 -> FP16
-    const bool directA = !scaled && usable_in_place(A, d.opA == PP_OP_N, d.M, d.K, d.lda, d.strideA, d.batch);
+    const bool directA = !scaled && usable_in_place(A, d.opA == PP_OP_N, d.M, d.K, d.lda, d.strideA, d.batch, BMo);
     const bool directB = !scaled && usable_in_place(B, d.opB == PP_OP_T, d.N, d.K, d.ldb, d.strideB, d.batch);
     g_last_packed = (directA ? 0 : 1) | (directB ? 0 : 2);
     const int64_t bA = directA ? 0 : (int64_t)Mp * Kp, bB = directB ? 0 : (int64_t)Np * Kp;   // packed elems per batch
@@ -909,8 +937,7 @@ static bool run_tc(const pp_gemm_desc &d, const void *A, const void *B, void *C,
     else         { op.B = (const char *)Bp; op.pitchB = (int64_t)Kp * sizeof(TO); op.batchB = bB * sizeof(TO); }
     op.kbpp = (int)((int64_t)Kp * sizeof(TO) / TcConfig::BKB);
     op.npairs = 1;
-    k_v6_tc<TO><<<dim3(Np / TcConfig::BN, Mp / TcConfig::BM, d.batch), TcConfig::THREADS, TcConfig::SMEM_BYTES, st>>>(
-        op, d, eA, eB, Mp, Np, C);
+    launch_tc<TO>(big, op, d, eA, eB, Mp, Np, C, st);              // v21
     return true;
 }
 
@@ -932,8 +959,10 @@ extern "C" int pp_gemm_init(void) {
     int dev = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&g_num_sms, cudaDevAttrMultiProcessorCount, dev);
-    cudaFuncSetAttribute(k_v6_tc<__half>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
-    cudaFuncSetAttribute(k_v6_tc<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
+    cudaFuncSetAttribute(k_v6_tc<__half, TcConfig>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
+    cudaFuncSetAttribute(k_v6_tc<__nv_bfloat16, TcConfig>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfig::SMEM_BYTES);
+    cudaFuncSetAttribute(k_v6_tc<__half, TcConfigBig>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfigBig::SMEM_BYTES);
+    cudaFuncSetAttribute(k_v6_tc<__nv_bfloat16, TcConfigBig>, cudaFuncAttributeMaxDynamicSharedMemorySize, TcConfigBig::SMEM_BYTES);
     return 0;
 }
 
