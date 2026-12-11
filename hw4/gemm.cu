@@ -1,3 +1,14 @@
+// gemm.cu -- STEP v20: v19 + 8-bit balanced Ozaki digits (fewer INT8 products)
+// v20 change (only this): Ozaki digits were 7-bit truncated (|d| <= 127, 7 bits per digit).
+//   Now (for S <= 7) they are base-256 digits rounded to nearest, d in [-128, 127]:
+//     q = round(x * 2^(8S-1-e)),  q = sum_s d_s 256^(S-1-s)
+//   so S digits carry 8S-1 bits plus round-to-nearest (error bound = 8S truncated bits),
+//   instead of 7S. tol 1e-12 now needs S=6 (21 INT8 GEMMs) instead of S=7 (28).
+//   * row exponent with 1/128 slack (max * 129/128 < 2^e) keeps the top digit <= 127
+//   * products are <= 128*128, so the INT32-safe chain is 2040 k-blocks (was 2080)
+//   * error model: same calibrated formula with bits = 8S (was 7S)
+//   S >= 8 (very tight tol) keeps the v19 7-bit digits.
+// ---- v19 notes ----
 // gemm.cu -- STEP v19: v18 + faster Ozaki digit split (k_oz_pack)
 // v19 change (only this): k_oz_pack used 3*S FP64 ops per element (x*=128, trunc, x-=dg) and
 //   1-byte stores. FP64 runs at 1/64 rate on RTX 5090, so for S=7 the pack was FP64-bound
@@ -438,7 +449,7 @@ __host__ __device__ __forceinline__ int fix_e(int e) { return e < -4000 ? 0 : e;
 // grid = (ceil(R/32), K chunks, batch); exps must be pre-filled with 0x80808080.
 template <class TIN>
 __global__ void k_oz_rowexp(const TIN *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
-                            int *exps, int Rp, int kchunk) {
+                            int *exps, int Rp, int kchunk, double slack = 1.0) {   // v20: slack
     using M = typename MathT<TIN>::type;                          // v16
     const TIN *Xb = X + (int64_t)blockIdx.z * sbatch;
     int r0 = blockIdx.x * 32;
@@ -452,7 +463,7 @@ __global__ void k_oz_rowexp(const TIN *X, int R, int K, int64_t sr, int64_t sk, 
             M m = 0;
             for (int k = k0 + lane; k < k1; k += 32) m = max(m, abs(cvt<M>(Xb[(int64_t)r * sr + k])));
             for (int o = 16; o; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffff, m, o));
-            if (lane == 0 && m > 0) { int e; frexp((double)m, &e); atomicMax(eb + r, e); }
+            if (lane == 0 && m > 0) { int e; frexp((double)m * slack, &e); atomicMax(eb + r, e); }
         }
     } else {                             // rows contiguous along r: lanes along r
         __shared__ M red[8][32];
@@ -464,7 +475,7 @@ __global__ void k_oz_rowexp(const TIN *X, int R, int K, int64_t sr, int64_t sk, 
         __syncthreads();
         if (warp == 0 && r < R) {
             for (int w = 1; w < 8; ++w) m = max(m, red[w][lane]);
-            if (m > 0) { int e; frexp((double)m, &e); atomicMax(eb + r, e); }
+            if (m > 0) { int e; frexp((double)m * slack, &e); atomicMax(eb + r, e); }
         }
     }
 }
@@ -472,7 +483,7 @@ __global__ void k_oz_rowexp(const TIN *X, int R, int K, int64_t sr, int64_t sk, 
 // Split X(r, k) into S int8 digits: out[s][b][Rp][Kp] (K contiguous, zero padded).
 template <class TIN>
 __global__ void k_oz_pack(const TIN *X, int R, int K, int64_t sr, int64_t sk, int64_t sbatch,
-                          const int *exps, int Rp, int Kp, int S, int8_t *out, int64_t slice_elems) {
+                          const int *exps, int Rp, int Kp, int S, int8_t *out, int64_t slice_elems, int b8 = 0) {
     __shared__ double t[32][33];
     int b = blockIdx.z;
     const TIN *Xb = X + (int64_t)b * sbatch;
@@ -510,11 +521,28 @@ __global__ void k_oz_pack(const TIN *X, int R, int K, int64_t sr, int64_t sk, in
     // v19: thread -> (row rr, 4 consecutive k); 256 threads = 32 rows x 8 groups of 4
     const int tid = ty * 32 + tx, rr = tid >> 3, kq = (tid & 7) * 4, r = r0 + rr;
     const int e = fix_e(exps[(int64_t)b * Rp + r]);
+    int8_t *o = out + (int64_t)b * Rp * Kp + (int64_t)r * Kp + k0 + kq;   // 4-byte aligned (Kp % 64 == 0)
+    if (b8) {                                            // v20: balanced base-256 digits, S <= 7
+        long long q[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u)                      // |q| < 2^(8S-1) * 128/129, exact rounding
+            q[u] = __double2ll_rn(ldexp(t[rr][kq + u], 8 * S - 1 - e));
+        for (int sl = S - 1; sl >= 0; --sl) {            // least significant digit first
+            uint32_t w = 0;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                long long d = sl ? ((q[u] + 128) & 255) - 128 : q[u];   // in [-128, 127]
+                q[u] = (q[u] - d) >> 8;                  // exact
+                w |= (uint32_t)(uint8_t)(int8_t)d << (8 * u);
+            }
+            *reinterpret_cast<uint32_t *>(o + sl * slice_elems) = w;
+        }
+        return;
+    }
     long long q[4];
 #pragma unroll
     for (int u = 0; u < 4; ++u)                          // |q| < 2^(7S) <= 2^56, exact
         q[u] = __double2ll_rz(ldexp(t[rr][kq + u], 7 * S - e));
-    int8_t *o = out + (int64_t)b * Rp * Kp + (int64_t)r * Kp + k0 + kq;   // 4-byte aligned (Kp % 64 == 0)
     for (int sl = S - 1; sl >= 0; --sl) {                // least significant digit first
         uint32_t w = 0;
 #pragma unroll
@@ -610,6 +638,7 @@ static char *ws_reserve(size_t bytes) {
 enum Path { PATH_FP32 = 0, PATH_FP64 = 1, PATH_TC = 2, PATH_OZAKI = 3, PATH_TC2 = 4 };
 static const char *path_name[] = {"fp32-simt", "fp64-simt", "tensor-core", "ozaki-int8", "tensor-core-x2"};
 static int g_oz_S = 0;          // digits chosen for the Ozaki path
+static int g_oz_b8 = 0;         // v20: 1 = 8-bit balanced digits
 static int g_num_sms = 170;
 static const double SAFETY = 0.5;            // a path is allowed if err_est <= SAFETY * tol
 static const double ACC_C = 0.5;             // calibrated FP32-accumulation factor (see header)
@@ -651,7 +680,9 @@ static void simt_split_plan(const pp_gemm_desc &d, int BM, int BN, int *splits_o
 
 static const double OZ_C = 1.0;              // calibrated Ozaki error factor, no sqrt(K) (see header)
 static const double TC_C = 0.1;              // calibrated FP16-rounding factor of the TC path (see header)
-static double ozaki_est(int K, int S) { (void)K; return OZ_C * (S + 1) * std::ldexp(1.0, 3 - 7 * S); }
+// v20: bits = 7S for 7-bit truncated digits, 8S for 8-bit round-to-nearest digits
+// (8S-1 kept bits + half-ulp rounding = same bound as 8S truncated bits)
+static double ozaki_est(int K, int S, int b8 = 0) { (void)K; return OZ_C * (S + 1) * std::ldexp(1.0, 3 - (b8 ? 8 : 7) * S); }
 
 static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cudaStream_t st, double *est_out) {
     bool in16 = d.typeAB == PP_FP16 || d.typeAB == PP_BF16;
@@ -666,7 +697,8 @@ static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cud
     if (g_force) {
         if (!strncmp(g_force, "ozaki", 5)) {
             g_oz_S = std::max(2, std::min(10, atoi(g_force + 5) ? atoi(g_force + 5) : 8));
-            *est_out = ozaki_est(d.K, g_oz_S);
+            g_oz_b8 = g_oz_S <= 7;
+            *est_out = ozaki_est(d.K, g_oz_S, g_oz_b8);
             return PATH_OZAKI;
         }
         if (!strcmp(g_force, "tc2")) { *est_out = est_tc2; return PATH_TC2; }
@@ -683,8 +715,10 @@ static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cud
     }
     // new in v7: Ozaki on INT8 Tensor Cores (needs tiles big enough to be worth packing)
     if (d.M >= 64 && d.N >= 64) {
-        for (int S = 2; S <= 10; ++S)
-            if (ozaki_est(d.K, S) <= lim) { g_oz_S = S; *est_out = ozaki_est(d.K, S); return PATH_OZAKI; }
+        for (int S = 2; S <= 7; ++S)          // v20: 8-bit digits first
+            if (ozaki_est(d.K, S, 1) <= lim) { g_oz_S = S; g_oz_b8 = 1; *est_out = ozaki_est(d.K, S, 1); return PATH_OZAKI; }
+        for (int S = 8; S <= 10; ++S)
+            if (ozaki_est(d.K, S) <= lim) { g_oz_S = S; g_oz_b8 = 0; *est_out = ozaki_est(d.K, S); return PATH_OZAKI; }
     }
     *est_out = 0.0;
     return PATH_FP64;
@@ -692,7 +726,7 @@ static Path choose_path(const pp_gemm_desc &d, const void *A, const void *B, cud
 
 // Ozaki path. Returns false if the workspace is not available (caller falls back to FP64 SIMT).
 template <class TIN>
-static bool run_ozaki(const pp_gemm_desc &d, int S, const void *A, const void *B, void *C, cudaStream_t st) {
+static bool run_ozaki(const pp_gemm_desc &d, int S, int b8, const void *A, const void *B, void *C, cudaStream_t st) {
     // v18: big 256x128 tiles only if there are enough of them (>= 2 waves without split-K)
     const int64_t big_tiles = (int64_t)rup(d.M, TcConfigBig::BM) / TcConfigBig::BM *
                               (rup(d.N, TcConfigBig::BN) / TcConfigBig::BN) * d.batch;
@@ -705,7 +739,8 @@ static bool run_ozaki(const pp_gemm_desc &d, int S, const void *A, const void *B
     int splits = 1;
     if (tiles < 2LL * g_num_sms) splits = (int)std::min<int64_t>(16, (2LL * g_num_sms + tiles - 1) / tiles);
     splits = std::max(1, std::min(splits, kbpp / 8));
-    splits = std::max(splits, (S * kbpp + 2079) / 2080);
+    const int kmax = b8 ? 2040 : 2080;                   // v20: |d| <= 128 -> 2040*64*128*128 < 2^31
+    splits = std::max(splits, (S * kbpp + kmax - 1) / kmax);
     if ((int64_t)d.batch * splits > 65535) return false;
 
     const int64_t slA = (int64_t)d.batch * Mp * Kp, slB = (int64_t)d.batch * Np * Kp;   // elements per digit slice
@@ -725,14 +760,14 @@ static bool run_ozaki(const pp_gemm_desc &d, int S, const void *A, const void *B
     cudaMemsetAsync(eB, 0x80, (size_t)d.batch * Np * 4, st);
     const int kchunk = 4096;
     k_oz_rowexp<TIN><<<dim3((d.M + 31) / 32, (d.K + kchunk - 1) / kchunk, d.batch), 256, 0, st>>>(
-        (const TIN *)A, d.M, d.K, asr, ask, d.strideA, eA, Mp, kchunk);
+        (const TIN *)A, d.M, d.K, asr, ask, d.strideA, eA, Mp, kchunk, b8 ? 129.0 / 128.0 : 1.0);
     k_oz_rowexp<TIN><<<dim3((d.N + 31) / 32, (d.K + kchunk - 1) / kchunk, d.batch), 256, 0, st>>>(
-        (const TIN *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Np, kchunk);
+        (const TIN *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Np, kchunk, b8 ? 129.0 / 128.0 : 1.0);
     // 2. digits
     k_oz_pack<TIN><<<dim3(Kp / 32, Mp / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TIN *)A, d.M, d.K, asr, ask, d.strideA, eA, Mp, Kp, S, dA, slA);
+        (const TIN *)A, d.M, d.K, asr, ask, d.strideA, eA, Mp, Kp, S, dA, slA, b8);
     k_oz_pack<TIN><<<dim3(Kp / 32, Np / 32, d.batch), dim3(32, 8), 0, st>>>(
-        (const TIN *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Np, Kp, S, dB, slB);
+        (const TIN *)B, d.N, d.K, bsr, bsk, d.strideB, eB, Np, Kp, S, dB, slB, b8);
     // 3. one INT8 GEMM per anti-diagonal dd: pairs (s, dd - s), weight 2^(-7(dd+2))
     TcOperands op = {};
     op.A = (const char *)dA; op.B = (const char *)dB;
@@ -745,7 +780,7 @@ static bool run_ozaki(const pp_gemm_desc &d, int S, const void *A, const void *B
         op.npairs = dd + 1;
         for (int sl = 0; sl <= dd; ++sl) { op.pa[sl] = (unsigned char)sl; op.pb[sl] = (unsigned char)(dd - sl); }
         ep.accumulate = dd > 0;
-        ep.pshift = -7 * (dd + 2);
+        ep.pshift = b8 ? 2 - 8 * (dd + 2) : -7 * (dd + 2);   // v20: x = 2^e * sum d_s 2^(1-8(s+1))
         if (big)
             k_oz_gemm<TcConfigBig><<<dim3(Np / TcConfigBig::BN, Mp / TcConfigBig::BM, d.batch * splits),
                                      TcConfigBig::THREADS, TcConfigBig::SMEM_BYTES, st>>>(op, ep, op.npairs * kbpp);
@@ -931,10 +966,10 @@ extern "C" int pp_gemm(const pp_gemm_desc *desc, const void *A, const void *B, v
     if (p == PATH_OZAKI) {
         bool ok = false;
         switch (d.typeAB) {
-            case PP_FP16: ok = run_ozaki<__half>(d, g_oz_S, A, B, C, stream); break;
-            case PP_BF16: ok = run_ozaki<__nv_bfloat16>(d, g_oz_S, A, B, C, stream); break;
-            case PP_FP32: ok = run_ozaki<float>(d, g_oz_S, A, B, C, stream); break;
-            default:      ok = run_ozaki<double>(d, g_oz_S, A, B, C, stream); break;
+            case PP_FP16: ok = run_ozaki<__half>(d, g_oz_S, g_oz_b8, A, B, C, stream); break;
+            case PP_BF16: ok = run_ozaki<__nv_bfloat16>(d, g_oz_S, g_oz_b8, A, B, C, stream); break;
+            case PP_FP32: ok = run_ozaki<float>(d, g_oz_S, g_oz_b8, A, B, C, stream); break;
+            default:      ok = run_ozaki<double>(d, g_oz_S, g_oz_b8, A, B, C, stream); break;
         }
         if (!ok) p = PATH_FP64;                                          // no workspace: FP64 fallback
     }
@@ -944,7 +979,7 @@ extern "C" int pp_gemm(const pp_gemm_desc *desc, const void *A, const void *B, v
     if (g_debug && p == PATH_TC)
         fprintf(stderr, "[pp_gemm]   pack: %s\n", g_last_packed == 3 ? "A, B" : g_last_packed == 1 ? "A only" :
                                                   g_last_packed == 2 ? "B only" : "none (both in place)");
-    if (g_debug && p == PATH_OZAKI) fprintf(stderr, "[pp_gemm]   ozaki digits S=%d (%d INT8 products)\n", g_oz_S, g_oz_S * (g_oz_S + 1) / 2);
+    if (g_debug && p == PATH_OZAKI) fprintf(stderr, "[pp_gemm]   ozaki digits S=%d %s (%d INT8 products)\n", g_oz_S, g_oz_b8 ? "8-bit" : "7-bit", g_oz_S * (g_oz_S + 1) / 2);
     if (p == PATH_FP32 || p == PATH_FP64) {
         switch (d.typeAB) {
             case PP_FP16: run_simt<__half>(p, d, A, B, C, stream); break;
