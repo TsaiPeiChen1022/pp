@@ -1,3 +1,11 @@
+// attn.cu -- HW4-b FlashAttention, STEP b-v2
+// b-v2 change (only this): split-KV. When there are too few (query block, batch) pairs to
+//   fill the GPU (few queries / long keys, small B), the key range of every query block is
+//   cut into `splits` parts (blockIdx.z). Each part writes its unnormalized O, running max m
+//   and sum l to a small FP32 workspace, and k_attn_combine merges them:
+//     M = max_s m_s,  O = sum_s 2^(m_s - M) O_s / sum_s 2^(m_s - M) l_s
+//   splits = 1 keeps the b-v1 behaviour (normalize and store directly).
+// ---- b-v1 notes ----
 // attn.cu -- HW4-b FlashAttention, STEP b-v1
 // b-v1 change (only this): FP32 inputs also use a fused FlashAttention kernel (k_flash_f32)
 //   instead of the host-API stream path. Products on TF32 tensor cores from the library:
@@ -34,6 +42,49 @@ using namespace ppg;
 
 static int g_adebug = 0;
 
+// ---------------------------------------------------------------- split-KV partials (b-v2)
+// Opart[z][b][row][D] = unnormalized O, ML[z][b][row] = (m, l) in the log2 domain.
+template <int D>
+__device__ __forceinline__ void write_empty_part(float *Opart, float *ML, int b, int q0, int BR, int Nq) {
+    const int64_t base = ((int64_t)blockIdx.z * gridDim.y + b) * Nq;
+    const int rows = min(BR, Nq - q0);
+    for (int i = threadIdx.x; i < rows * D; i += blockDim.x) Opart[(base + q0) * D + i] = 0.f;
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+        ML[(base + q0 + i) * 2] = -INFINITY;
+        ML[(base + q0 + i) * 2 + 1] = 0.f;
+    }
+}
+template <int D, int NT_O>
+__device__ __forceinline__ void store_part(float *Opart, float *ML, int b, int row, int Nq, const float (&o)[NT_O][4],
+                                           int h, float m, float l) {
+    const int64_t r = ((int64_t)blockIdx.z * gridDim.y + b) * Nq + row;
+    float *dst = Opart + r * D + (threadIdx.x & 3) * 2;
+#pragma unroll
+    for (int j = 0; j < NT_O; ++j) *reinterpret_cast<float2 *>(dst + j * 8) = make_float2(o[j][2 * h], o[j][2 * h + 1]);
+    if ((threadIdx.x & 3) == 0) { ML[r * 2] = m; ML[r * 2 + 1] = l; }
+}
+__device__ __forceinline__ void store1(__half *p, float v) { *p = __float2half_rn(v); }
+__device__ __forceinline__ void store1(__nv_bfloat16 *p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void store1(float *p, float v) { *p = v; }
+// grid (Nq, B), D threads: one output row
+template <class T>
+__global__ void k_attn_combine(const float *Opart, const float *ML, int splits, int B, int Nq, int D, T *O) {
+    const int row = blockIdx.x, b = blockIdx.y, c = threadIdx.x;
+    const int64_t stride = (int64_t)B * Nq;                  // rows between splits
+    const int64_t r0 = (int64_t)b * Nq + row;
+    float M = -INFINITY;
+    for (int z = 0; z < splits; ++z) M = fmaxf(M, ML[(r0 + z * stride) * 2]);
+    float num = 0.f, den = 0.f;
+    for (int z = 0; z < splits; ++z) {
+        const float mz = ML[(r0 + z * stride) * 2];
+        if (mz == -INFINITY) continue;
+        const float w = exp2f(mz - M);
+        den += w * ML[(r0 + z * stride) * 2 + 1];
+        num += w * Opart[(r0 + z * stride) * D + c];
+    }
+    store1(O + r0 * D + c, den > 0.f ? num / den : 0.f);
+}
+
 // ---------------------------------------------------------------- fused kernel (FP16 / BF16)
 constexpr int FA_BR = 128, FA_BC = 64, FA_WARPS = 8, FA_THREADS = FA_WARPS * 32;
 template <int D> struct FaSmem {
@@ -47,7 +98,7 @@ __device__ __forceinline__ void store2(__nv_bfloat16 *p, float x, float y) { *re
 template <class T, int D>
 __global__ void __launch_bounds__(FA_THREADS, 1)
 k_flash(const T *__restrict__ Q, const T *__restrict__ K, const T *__restrict__ V, T *__restrict__ O,
-        int Nq, int Nkv, int causal, float scale_log2) {
+        int Nq, int Nkv, int causal, float scale_log2, int splits, float *Opart, float *ML) {
     constexpr int LD = FaSmem<D>::LD, ROWB = D * 2;
     constexpr int NT_S = FA_BC / 8, NT_O = D / 8, KS_PV = FA_BC / 16;
     extern __shared__ __align__(128) char smem[];
@@ -64,12 +115,18 @@ k_flash(const T *__restrict__ Q, const T *__restrict__ K, const T *__restrict__ 
 
     int nkb = (Nkv + FA_BC - 1) / FA_BC;
     if (causal) nkb = min(nkb, (q0 + FA_BR - 1 + off) / FA_BC + 1);
+    // b-v2: this block's share of the key blocks
+    const int kb_begin = (int)((int64_t)nkb * blockIdx.z / splits), kb_end = (int)((int64_t)nkb * (blockIdx.z + 1) / splits);
+    if (kb_begin >= kb_end) {                                // empty share: m = -inf, l = 0, O = 0
+        write_empty_part<D>(Opart, ML, b, q0, FA_BR, Nq);
+        return;
+    }
 
     // prologue: group 1 = Q + K_0, group 2 = V_0
     tile_copy_async<FA_BR, ROWB, FA_THREADS>(sQ, LD, gQ, ROWB, min(FA_BR, Nq - q0));
-    tile_copy_async<FA_BC, ROWB, FA_THREADS>(sK, LD, gK, ROWB, min(FA_BC, Nkv));
+    tile_copy_async<FA_BC, ROWB, FA_THREADS>(sK, LD, gK + (int64_t)kb_begin * FA_BC * ROWB, ROWB, min(FA_BC, Nkv - kb_begin * FA_BC));
     cp_async_commit();
-    tile_copy_async<FA_BC, ROWB, FA_THREADS>(sV, LD, gV, ROWB, min(FA_BC, Nkv));
+    tile_copy_async<FA_BC, ROWB, FA_THREADS>(sV, LD, gV + (int64_t)kb_begin * FA_BC * ROWB, ROWB, min(FA_BC, Nkv - kb_begin * FA_BC));
     cp_async_commit();
 
     float o[1][NT_O][4];
@@ -80,7 +137,7 @@ k_flash(const T *__restrict__ Q, const T *__restrict__ K, const T *__restrict__ 
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};  // rows (lane>>2) and (lane>>2)+8 of this warp
     const int row_base = q0 + warp * 16 + (lane >> 2);
 
-    for (int kb = 0; kb < nkb; ++kb) {
+    for (int kb = kb_begin; kb < kb_end; ++kb) {
         const int k0 = kb * FA_BC;
         cp_async_wait<1>();                                   // K_kb (and Q) landed
         __syncthreads();
@@ -93,7 +150,7 @@ k_flash(const T *__restrict__ Q, const T *__restrict__ K, const T *__restrict__ 
             for (int r = 0; r < 4; ++r) s[0][j][r] = 0.f;
         warp_mma_nk<T, 1, NT_S, D / 16>(s, sQ, LD, warp * 16, sK, LD, 0);
         __syncthreads();                                      // everyone is done with sK
-        if (kb + 1 < nkb)
+        if (kb + 1 < kb_end)
             tile_copy_async<FA_BC, ROWB, FA_THREADS>(sK, LD, gK + (int64_t)(k0 + FA_BC) * ROWB, ROWB,
                                                      min(FA_BC, Nkv - k0 - FA_BC));
         cp_async_commit();
@@ -143,19 +200,24 @@ k_flash(const T *__restrict__ Q, const T *__restrict__ K, const T *__restrict__ 
         __syncthreads();
         warp_mma_reg_kn<T, NT_O, KS_PV>(o[0], pa, sV, LD, 0, 0);
         __syncthreads();                                      // everyone is done with sV
-        if (kb + 1 < nkb)
+        if (kb + 1 < kb_end)
             tile_copy_async<FA_BC, ROWB, FA_THREADS>(sV, LD, gV + (int64_t)(k0 + FA_BC) * ROWB, ROWB,
                                                      min(FA_BC, Nkv - k0 - FA_BC));
         cp_async_commit();
     }
     cp_async_wait<0>();
 
-    // O = O / l, store rows < Nq
+    // O = O / l, store rows < Nq   (b-v2: or the raw partial when split)
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
         float lt = l[h];
         lt += __shfl_xor_sync(0xffffffff, lt, 1);
         lt += __shfl_xor_sync(0xffffffff, lt, 2);
+        if (splits > 1) {
+            const int row = row_base + 8 * h;
+            if (row < Nq) store_part<D, NT_O>(Opart, ML, b, row, Nq, o[0], h, m[h], lt);
+            continue;
+        }
         const float inv = lt > 0.f ? 1.f / lt : 0.f;
         const int row = row_base + 8 * h;
         if (row >= Nq) continue;
@@ -165,6 +227,35 @@ k_flash(const T *__restrict__ Q, const T *__restrict__ K, const T *__restrict__ 
     }
 }
 
+// b-v2: how many key splits. Enough (query block, batch, split) blocks for ~2 waves,
+// at least 4 key blocks per split, partial buffer <= 256 MiB.
+static float *g_part = nullptr;
+static size_t g_part_cap = 0;
+static int g_sms = 170;
+static int g_last_splits = 1;
+static int plan_splits(const pp_attn_desc &d, int nqb, int nkb_full, float **Opart, float **ML) {
+    const int64_t base = (int64_t)nqb * d.B;
+    int s = 1;
+    if (base < g_sms) {
+        s = (int)((2LL * g_sms + base - 1) / base);
+        s = std::min(s, std::max(1, nkb_full / 4));
+        s = std::min(s, 256);
+    }
+    const size_t per = (size_t)d.B * d.Nq * (d.D + 2) * sizeof(float);   // one split
+    while (s > 1 && (size_t)s * per > ((size_t)256 << 20)) --s;
+    g_last_splits = s;
+    if (s == 1) return 1;
+    size_t need = (size_t)s * per;
+    if (need > g_part_cap) {
+        if (g_part) cudaFree(g_part);
+        if (cudaMalloc(&g_part, need) != cudaSuccess) { g_part = nullptr; g_part_cap = 0; cudaGetLastError(); g_last_splits = 1; return 1; }
+        g_part_cap = need;
+    }
+    *Opart = g_part;
+    *ML = g_part + (size_t)s * d.B * d.Nq * d.D;
+    return s;
+}
+
 template <class T, int D>
 static int launch_flash(const pp_attn_desc &d, const void *Q, const void *K, const void *V, void *O, cudaStream_t st) {
     static bool attr = false;
@@ -172,10 +263,14 @@ static int launch_flash(const pp_attn_desc &d, const void *Q, const void *K, con
         cudaFuncSetAttribute(k_flash<T, D>, cudaFuncAttributeMaxDynamicSharedMemorySize, FaSmem<D>::BYTES);
         attr = true;
     }
-    dim3 grid((d.Nq + FA_BR - 1) / FA_BR, d.B);
+    const int nqb = (d.Nq + FA_BR - 1) / FA_BR;
+    float *Opart = nullptr, *ML = nullptr;
+    const int splits = plan_splits(d, nqb, (d.Nkv + FA_BC - 1) / FA_BC, &Opart, &ML);   // b-v2
+    dim3 grid(nqb, d.B, splits);
     float scale_log2 = (float)(d.scale * 1.4426950408889634);   // exp(x) = exp2(x * log2(e))
     k_flash<T, D><<<grid, FA_THREADS, FaSmem<D>::BYTES, st>>>((const T *)Q, (const T *)K, (const T *)V, (T *)O,
-                                                             d.Nq, d.Nkv, d.causal, scale_log2);
+                                                             d.Nq, d.Nkv, d.causal, scale_log2, splits, Opart, ML);
+    if (splits > 1) k_attn_combine<T><<<dim3(d.Nq, d.B), D, 0, st>>>(Opart, ML, splits, d.B, d.Nq, D, (T *)O);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
@@ -190,7 +285,7 @@ template <int D> struct F32Cfg {
 template <int D, int SPLIT>
 __global__ void __launch_bounds__(F32_THREADS, 1)
 k_flash_f32(const float *__restrict__ Q, const float *__restrict__ K, const float *__restrict__ V, float *__restrict__ O,
-            int Nq, int Nkv, int causal, float scale_log2) {
+            int Nq, int Nkv, int causal, float scale_log2, int splits, float *Opart, float *ML) {
     constexpr int BR = F32_BR, BC = F32Cfg<D>::BC, LD = F32Cfg<D>::LD, ROWB = D * 4;
     constexpr int NT_S = BC / 8, NT_O = D / 8;
     extern __shared__ __align__(128) char smem[];
@@ -207,11 +302,17 @@ k_flash_f32(const float *__restrict__ Q, const float *__restrict__ K, const floa
 
     int nkb = (Nkv + BC - 1) / BC;
     if (causal) nkb = min(nkb, (q0 + BR - 1 + off) / BC + 1);
+    // b-v2: this block's share of the key blocks
+    const int kb_begin = (int)((int64_t)nkb * blockIdx.z / splits), kb_end = (int)((int64_t)nkb * (blockIdx.z + 1) / splits);
+    if (kb_begin >= kb_end) {                                // empty share: m = -inf, l = 0, O = 0
+        write_empty_part<D>(Opart, ML, b, q0, BR, Nq);
+        return;
+    }
 
     tile_copy_async<BR, ROWB, F32_THREADS>(sQ, LD, gQ, ROWB, min(BR, Nq - q0));
-    tile_copy_async<BC, ROWB, F32_THREADS>(sK, LD, gK, ROWB, min(BC, Nkv));
+    tile_copy_async<BC, ROWB, F32_THREADS>(sK, LD, gK + (int64_t)kb_begin * BC * ROWB, ROWB, min(BC, Nkv - kb_begin * BC));
     cp_async_commit();
-    tile_copy_async<BC, ROWB, F32_THREADS>(sV, LD, gV, ROWB, min(BC, Nkv));
+    tile_copy_async<BC, ROWB, F32_THREADS>(sV, LD, gV + (int64_t)kb_begin * BC * ROWB, ROWB, min(BC, Nkv - kb_begin * BC));
     cp_async_commit();
 
     float o[NT_O][4];
@@ -222,7 +323,7 @@ k_flash_f32(const float *__restrict__ Q, const float *__restrict__ K, const floa
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     const int row_base = q0 + warp * 16 + (lane >> 2);
 
-    for (int kb = 0; kb < nkb; ++kb) {
+    for (int kb = kb_begin; kb < kb_end; ++kb) {
         const int k0 = kb * BC;
         cp_async_wait<1>();
         __syncthreads();
@@ -233,7 +334,7 @@ k_flash_f32(const float *__restrict__ Q, const float *__restrict__ K, const floa
             for (int r = 0; r < 4; ++r) s[0][j][r] = 0.f;
         warp_mma_nk_f32<SPLIT, 1, NT_S, D / 8>(s, sQ, LD, warp * 16, sK, LD, 0);   // S = Q K^T (library)
         __syncthreads();
-        if (kb + 1 < nkb)
+        if (kb + 1 < kb_end)
             tile_copy_async<BC, ROWB, F32_THREADS>(sK, LD, gK + (int64_t)(k0 + BC) * ROWB, ROWB, min(BC, Nkv - k0 - BC));
         cp_async_commit();
 
@@ -277,7 +378,7 @@ k_flash_f32(const float *__restrict__ Q, const float *__restrict__ K, const floa
         __syncthreads();
         warp_mma_acc_kn_f32<SPLIT, NT_O, NT_S>(o, s[0], sV, LD, 0, 0);            // O += P V (library)
         __syncthreads();
-        if (kb + 1 < nkb)
+        if (kb + 1 < kb_end)
             tile_copy_async<BC, ROWB, F32_THREADS>(sV, LD, gV + (int64_t)(k0 + BC) * ROWB, ROWB, min(BC, Nkv - k0 - BC));
         cp_async_commit();
     }
@@ -288,6 +389,11 @@ k_flash_f32(const float *__restrict__ Q, const float *__restrict__ K, const floa
         float lt = l[h];
         lt += __shfl_xor_sync(0xffffffff, lt, 1);
         lt += __shfl_xor_sync(0xffffffff, lt, 2);
+        if (splits > 1) {                                     // b-v2
+            const int row = row_base + 8 * h;
+            if (row < Nq) store_part<D, NT_O>(Opart, ML, b, row, Nq, o, h, m[h], lt);
+            continue;
+        }
         const float inv = lt > 0.f ? 1.f / lt : 0.f;
         const int row = row_base + 8 * h;
         if (row >= Nq) continue;
@@ -305,11 +411,15 @@ static int launch_flash_f32(const pp_attn_desc &d, const void *Q, const void *K,
         cudaFuncSetAttribute(k_flash_f32<D, SPLIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, F32Cfg<D>::BYTES);
         attr = true;
     }
-    dim3 grid((d.Nq + F32_BR - 1) / F32_BR, d.B);
+    const int nqb = (d.Nq + F32_BR - 1) / F32_BR;
+    float *Opart = nullptr, *ML = nullptr;
+    const int splits = plan_splits(d, nqb, (d.Nkv + F32Cfg<D>::BC - 1) / F32Cfg<D>::BC, &Opart, &ML);   // b-v2
+    dim3 grid(nqb, d.B, splits);
     float scale_log2 = (float)(d.scale * 1.4426950408889634);
     k_flash_f32<D, SPLIT><<<grid, F32_THREADS, F32Cfg<D>::BYTES, st>>>((const float *)Q, (const float *)K,
                                                                      (const float *)V, (float *)O, d.Nq, d.Nkv,
-                                                                     d.causal, scale_log2);
+                                                                     d.causal, scale_log2, splits, Opart, ML);
+    if (splits > 1) k_attn_combine<float><<<dim3(d.Nq, d.B), D, 0, st>>>(Opart, ML, splits, d.B, d.Nq, D, (float *)O);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
@@ -386,6 +496,9 @@ static int run_stream(const pp_attn_desc &d, const void *Q, const void *K, const
 extern "C" int pp_attn_init(void) {
     const char *e = getenv("PP_ATTN_DEBUG");
     g_adebug = e && atoi(e);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, dev);
     return pp_gemm_init();
 }
 
@@ -401,17 +514,23 @@ extern "C" int pp_attention(const pp_attn_desc *desc, const void *Q, const void 
                 d.D, (int)d.dtype, d.causal, d.tol,
                 !fused ? "stream" : (!f32 ? "fused-16bit" : (x3 ? "fused-fp32-3xtf32" : "fused-fp32-tf32")));
     if (!fused) return run_stream(d, Q, K, V, O, stream);
+    int rc;
     if (f32) {
-        if (d.D == 64) return x3 ? launch_flash_f32<64, 3>(d, Q, K, V, O, stream) : launch_flash_f32<64, 1>(d, Q, K, V, O, stream);
-        return x3 ? launch_flash_f32<128, 3>(d, Q, K, V, O, stream) : launch_flash_f32<128, 1>(d, Q, K, V, O, stream);
+        if (d.D == 64) rc = x3 ? launch_flash_f32<64, 3>(d, Q, K, V, O, stream) : launch_flash_f32<64, 1>(d, Q, K, V, O, stream);
+        else           rc = x3 ? launch_flash_f32<128, 3>(d, Q, K, V, O, stream) : launch_flash_f32<128, 1>(d, Q, K, V, O, stream);
+    } else if (d.dtype == PP_FP16) {
+        rc = d.D == 64 ? launch_flash<__half, 64>(d, Q, K, V, O, stream) : launch_flash<__half, 128>(d, Q, K, V, O, stream);
+    } else {
+        rc = d.D == 64 ? launch_flash<__nv_bfloat16, 64>(d, Q, K, V, O, stream)
+                       : launch_flash<__nv_bfloat16, 128>(d, Q, K, V, O, stream);
     }
-    if (d.dtype == PP_FP16) return d.D == 64 ? launch_flash<__half, 64>(d, Q, K, V, O, stream)
-                                             : launch_flash<__half, 128>(d, Q, K, V, O, stream);
-    return d.D == 64 ? launch_flash<__nv_bfloat16, 64>(d, Q, K, V, O, stream)
-                     : launch_flash<__nv_bfloat16, 128>(d, Q, K, V, O, stream);
+    if (g_adebug) fprintf(stderr, "[pp_attn]   key splits = %d\n", g_last_splits);   // b-v2
+    return rc;
 }
 
 extern "C" void pp_attn_finalize(void) {
+    if (g_part) cudaFree(g_part);
+    g_part = nullptr; g_part_cap = 0;
     if (g_S) cudaFree(g_S);
     g_S = nullptr; g_S_cap = 0;
 }
