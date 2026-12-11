@@ -1,3 +1,12 @@
+// attn.cu -- HW4-b FlashAttention, STEP b-v4
+// b-v4 changes (two small ones):
+//   1. FP32 uses 3xTF32 only when tol < 1e-3 (was 1e-2); looser tol (B1: 5e-3) uses one
+//      TF32 MMA per product. Estimated 1xTF32 error ~1e-3 (score error ~2^-11 through exp,
+//      plus rounding P to TF32), still under 5e-3.
+//   2. split-KV combine: at least 8 key blocks per split (was 4), and k_attn_combine uses
+//      256 threads per output row (D columns x 256/D split lanes, reduced in smem) instead
+//      of D threads walking all splits serially (b22: 256 splits, combine was 20% of time).
+// ---- b-v3 notes ----
 // attn.cu -- HW4-b FlashAttention, STEP b-v3
 // b-v3 change (only this): the 16-bit kernel's query-block height is a template parameter
 //   (NW warps x 16 rows). Few queries use small blocks instead of padding to 128 rows:
@@ -73,23 +82,33 @@ __device__ __forceinline__ void store_part(float *Opart, float *ML, int b, int r
 __device__ __forceinline__ void store1(__half *p, float v) { *p = __float2half_rn(v); }
 __device__ __forceinline__ void store1(__nv_bfloat16 *p, float v) { *p = __float2bfloat16_rn(v); }
 __device__ __forceinline__ void store1(float *p, float v) { *p = v; }
-// grid (Nq, B), D threads: one output row
+// grid (Nq, B), 256 threads: one output row. b-v4: thread = (column c, split lane ln);
+// lane ln sums splits ln, ln + lanes, ...; the lanes are added up in shared memory.
+constexpr int CMB_THREADS = 256;
 template <class T>
-__global__ void k_attn_combine(const float *Opart, const float *ML, int splits, int B, int Nq, int D, T *O) {
-    const int row = blockIdx.x, b = blockIdx.y, c = threadIdx.x;
+__global__ void __launch_bounds__(CMB_THREADS) k_attn_combine(const float *Opart, const float *ML, int splits, int B, int Nq, int D, T *O) {
+    __shared__ float s_num[CMB_THREADS], s_den[CMB_THREADS];
+    const int row = blockIdx.x, b = blockIdx.y;
+    const int lanes = CMB_THREADS / D, c = threadIdx.x % D, ln = threadIdx.x / D;
     const int64_t stride = (int64_t)B * Nq;                  // rows between splits
     const int64_t r0 = (int64_t)b * Nq + row;
     float M = -INFINITY;
-    for (int z = 0; z < splits; ++z) M = fmaxf(M, ML[(r0 + z * stride) * 2]);
+    for (int z = 0; z < splits; ++z) M = fmaxf(M, ML[(r0 + z * stride) * 2]);   // same address in a warp
     float num = 0.f, den = 0.f;
-    for (int z = 0; z < splits; ++z) {
+    for (int z = ln; z < splits; z += lanes) {
         const float mz = ML[(r0 + z * stride) * 2];
         if (mz == -INFINITY) continue;
         const float w = exp2f(mz - M);
         den += w * ML[(r0 + z * stride) * 2 + 1];
         num += w * Opart[(r0 + z * stride) * D + c];
     }
-    store1(O + r0 * D + c, den > 0.f ? num / den : 0.f);
+    s_num[threadIdx.x] = num;
+    s_den[threadIdx.x] = den;
+    __syncthreads();
+    if (ln == 0) {
+        for (int k = 1; k < lanes; ++k) { num += s_num[k * D + c]; den += s_den[k * D + c]; }
+        store1(O + r0 * D + c, den > 0.f ? num / den : 0.f);
+    }
 }
 
 // ---------------------------------------------------------------- fused kernel (FP16 / BF16)
@@ -249,7 +268,7 @@ static int plan_splits(const pp_attn_desc &d, int nqb, int nkb_full, float **Opa
     int s = 1;
     if (base < resident) {
         s = (int)((2LL * resident + base - 1) / base);
-        s = std::min(s, std::max(1, nkb_full / 4));
+        s = std::min(s, std::max(1, nkb_full / 8));            // b-v4: >= 8 key blocks per split
         s = std::min(s, 256);
     }
     const size_t per = (size_t)d.B * d.Nq * (d.D + 2) * sizeof(float);   // one split
@@ -284,7 +303,7 @@ static int launch_flash_nw(const pp_attn_desc &d, const void *Q, const void *K, 
     float scale_log2 = (float)(d.scale * 1.4426950408889634);   // exp(x) = exp2(x * log2(e))
     k_flash<T, D, NW><<<grid, Cfg::THREADS, Cfg::BYTES, st>>>((const T *)Q, (const T *)K, (const T *)V, (T *)O,
                                                              d.Nq, d.Nkv, d.causal, scale_log2, splits, Opart, ML);
-    if (splits > 1) k_attn_combine<T><<<dim3(d.Nq, d.B), D, 0, st>>>(Opart, ML, splits, d.B, d.Nq, D, (T *)O);
+    if (splits > 1) k_attn_combine<T><<<dim3(d.Nq, d.B), CMB_THREADS, 0, st>>>(Opart, ML, splits, d.B, d.Nq, D, (T *)O);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 // b-v3: pick the block height from Nq
@@ -440,7 +459,7 @@ static int launch_flash_f32(const pp_attn_desc &d, const void *Q, const void *K,
     k_flash_f32<D, SPLIT><<<grid, F32_THREADS, F32Cfg<D>::BYTES, st>>>((const float *)Q, (const float *)K,
                                                                      (const float *)V, (float *)O, d.Nq, d.Nkv,
                                                                      d.causal, scale_log2, splits, Opart, ML);
-    if (splits > 1) k_attn_combine<float><<<dim3(d.Nq, d.B), D, 0, st>>>(Opart, ML, splits, d.B, d.Nq, D, (float *)O);
+    if (splits > 1) k_attn_combine<float><<<dim3(d.Nq, d.B), CMB_THREADS, 0, st>>>(Opart, ML, splits, d.B, d.Nq, D, (float *)O);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
@@ -529,7 +548,7 @@ extern "C" int pp_attention(const pp_attn_desc *desc, const void *Q, const void 
     if (d.B <= 0 || d.Nq <= 0 || d.Nkv <= 0) return 0;
     const bool fused = d.D == 64 || d.D == 128;
     const bool f32 = d.dtype == PP_FP32;
-    const bool x3 = d.tol < 1e-2;                             // b-v1: 3xTF32 unless the tol is loose
+    const bool x3 = d.tol < 1e-3;                             // b-v4: 3xTF32 only for tight tol (was 1e-2)
     if (g_adebug)
         fprintf(stderr, "[pp_attn] B=%d Nq=%d Nkv=%d D=%d dtype=%d causal=%d tol=%.1e -> %s\n", d.B, d.Nq, d.Nkv,
                 d.D, (int)d.dtype, d.causal, d.tol,
